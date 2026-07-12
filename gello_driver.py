@@ -113,23 +113,25 @@ class GelloArm:
     # ── Position Reading ────────────────────────────────────────────
 
     def read_positions_raw(self):
-        """Read raw encoder ticks from all motors. Returns list of ints."""
-        self._group_sync_read = GroupSyncRead(
-            self.port_handler, self.packet_handler,
-            ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION)
-        for dxl_id in self.motor_ids:
-            self._group_sync_read.addParam(dxl_id)
+        """Read raw encoder ticks from all motors. Returns list of ints.
 
-        result = self._group_sync_read.txRxPacket()
+        Reuses the GroupSyncRead object across calls — only clears and
+        re-adds params each time to avoid allocation overhead.
+        """
+        grp = self._group_sync_read
+        grp.clearParam()
+        for dxl_id in self.motor_ids:
+            grp.addParam(dxl_id)
+
+        result = grp.txRxPacket()
         if result != COMM_SUCCESS:
             print(f"  [!] Sync read failed: {self.packet_handler.getTxRxResult(result)}")
-            self._group_sync_read.clearParam()
             return None
 
         positions = []
         for dxl_id in self.motor_ids:
-            if self._group_sync_read.isAvailable(dxl_id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION):
-                pos = self._group_sync_read.getData(dxl_id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION)
+            if grp.isAvailable(dxl_id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION):
+                pos = grp.getData(dxl_id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION)
                 # Convert unsigned 32-bit to signed (for multi-turn)
                 if pos > 0x7FFFFFFF:
                     pos -= 0x100000000
@@ -137,7 +139,6 @@ class GelloArm:
             else:
                 print(f"  [!] ID {dxl_id} not available")
                 positions.append(0)
-        self._group_sync_read.clearParam()
         return positions
 
     def read_joint_angles(self):

@@ -48,7 +48,7 @@ JOINT_OFFSETS = [
 UR5E_HOME = np.array([-_math.pi/2, -_math.pi/2, -_math.pi/2, -_math.pi/2, _math.pi/2, 0.0])
 
 # Smoothing: 0=instant, 0.5=heavy filtering
-SMOOTH_ALPHA = 0.15
+SMOOTH_ALPHA = 0.03   # low-latency: 3% prev weight (~0.5ms lag at 60Hz)
 
 # ── Safety engagement ──────────────────────────────────────────────
 # GELLO has no torque — it starts in a collapsed pose. To prevent the
@@ -117,19 +117,32 @@ class GelloTeleop:
     # ── Mapping ──────────────────────────────────────────────────
 
     def map_joints(self, gello_angles):
-        """GELLO joint angles → UR5e target qpos."""
+        """GELLO joint angles → UR5e target qpos.
+
+        Unwraps each joint relative to the previous target so the
+        UR5e always takes the shortest angular path — prevents
+        360° wrap-around rotations.
+        """
         if gello_angles is None:
             return None
 
-        targets = np.zeros(6)
+        raw = np.zeros(6)
         for ur5e_i, gello_i in enumerate(GELLO_TO_UR5E_MAP):
             if gello_i < len(gello_angles):
                 a = gello_angles[gello_i] * JOINT_SCALES[ur5e_i] + JOINT_OFFSETS[ur5e_i]
-                targets[ur5e_i] = a
+                raw[ur5e_i] = a
 
-        # Smoothing
         if self.prev_angles is not None:
-            targets = SMOOTH_ALPHA * self.prev_angles + (1 - SMOOTH_ALPHA) * targets
+            # Unwrap each joint to shortest path from previous
+            unwrapped = np.zeros(6)
+            for i in range(6):
+                diff = raw[i] - self.prev_angles[i]
+                unwrapped[i] = self.prev_angles[i] + np.arctan2(np.sin(diff), np.cos(diff))
+            # Exponential smoothing
+            targets = SMOOTH_ALPHA * self.prev_angles + (1 - SMOOTH_ALPHA) * unwrapped
+        else:
+            targets = raw.copy()
+
         self.prev_angles = targets.copy()
         return targets
 
