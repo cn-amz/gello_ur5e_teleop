@@ -1,10 +1,14 @@
-<mujoco model="ur5e_teleop_scene">
-  <compiler angle="radian" autolimits="true"/>
+<mujoco model="ur5e_2f85_scene">
+  <compiler angle="radian" autolimits="true"
+            meshdir="assets;../code/mujoco_menagerie/robotiq_2f85/assets"/>
 
-  <!-- Include base UR5e model -->
+  <!-- UR5e robot -->
   <include file="../code/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"/>
 
-  <!-- Environment visual + floor -->
+  <!-- Robotiq 2F-85 gripper (all names prefixed with gripper_) -->
+  <include file="gripper_2f85.xml"/>
+
+  <!-- Environment -->
   <asset>
     <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0"
              width="512" height="3072"/>
@@ -20,11 +24,13 @@
     <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
   </worldbody>
 
-  <statistic center="0.3 0 0.4" extent="0.9"/>
+  <!-- View settings -->
+  <statistic center="0.3 0 0.4" extent="1.0"/>
 
   <visual>
     <headlight diffuse="0.6 0.6 0.6" ambient="0.1 0.1 0.1" specular="0 0 0"/>
     <rgba haze="0.15 0.25 0.35 1"/>
     <global azimuth="150" elevation="-25"/>
   </visual>
+
 </mujoco>

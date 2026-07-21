@@ -9,7 +9,9 @@ Usage:
 
 Controls:
     Move the physical GELLO arm → simulated UR5e follows
-    Ctrl+C to quit
+    [SPACE]  Force-engage teleop
+    [G]      Toggle gripper open / close
+    Ctrl+C   Quit
 """
 
 import time
@@ -86,7 +88,19 @@ class GelloTeleop:
             self.model.actuator(name).id for name in self.actuator_names
         ]
 
-        print(f"[MuJoCo] {self.model.njnt} joints, {self.model.nu} actuators")
+        # Re-parent gripper to UR5e wrist_3_link (avoids weld constraint issues)
+        w3_id = self.model.body("wrist_3_link").id
+        gm_id = self.model.body("gripper_base_mount").id
+        self.model.body_parentid[gm_id] = w3_id
+        # Mount at attachment_site: pos="0 0.1 0" quat="-1 1 0 0"
+        self.model.body_pos[gm_id] = [0.0, 0.1, 0.0]
+        self.model.body_quat[gm_id] = [-1.0, 1.0, 0.0, 0.0]
+
+        # Gripper actuator (Robotiq 2F-85, ctrlrange 0=open 255=closed)
+        self.gripper_actuator_id = self.model.actuator("gripper_fingers").id
+
+        print(f"[MuJoCo] {self.model.njnt} joints, {self.model.nu} actuators "
+              f"(UR5e ×6 + gripper ×1)")
 
         # GELLO driver
         self.gello = GelloArm()
@@ -94,6 +108,7 @@ class GelloTeleop:
 
         # State
         self.prev_angles = None
+        self.gripper_closed = False            # toggle state for G key
 
     # ── Connect ──────────────────────────────────────────────────
 
@@ -167,18 +182,21 @@ class GelloTeleop:
         ramp_start_ctrl = None              # ctrl at engagement moment
         last_status_time = 0.0
 
-        # Mutable flag set by keyboard callback (runs in viewer thread)
+        # Mutable flags set by keyboard callback (runs in viewer thread)
         force_engage = [False]
+        gripper_toggle = [False]
 
         def key_callback(keycode: int):
             if keycode == 32:               # SPACE
                 force_engage[0] = True
+            elif keycode in (71, 103):      # G / g
+                gripper_toggle[0] = True
 
         print("\n" + "=" * 55)
         print("  GELLO → UR5e Teleop  |  Ctrl+C to quit")
+        print("  [G] Toggle gripper   |  [SPACE] Engage teleop")
         if self.gello_connected:
             print("  Move GELLO near home → auto-engage")
-            print("  OR press [SPACE] to force-engage now")
         print("=" * 55)
 
         with mujoco.viewer.launch_passive(
@@ -244,6 +262,13 @@ class GelloTeleop:
                             print("=" * 55)
                             force_engage[0] = False
 
+                    # ── Gripper toggle (G key) ──────────────
+                    if gripper_toggle[0]:
+                        self.gripper_closed = not self.gripper_closed
+                        state = "CLOSED (ctrl=255)" if self.gripper_closed else "OPEN (ctrl=0)"
+                        print(f"\n[Gripper] {state}")
+                        gripper_toggle[0] = False
+
                     # ── Apply control ─────────────────────────
                     if engaged:
                         targets = self.map_joints(gello_angles)
@@ -267,6 +292,10 @@ class GelloTeleop:
                         # ── WAITING: lock UR5e at home ────────
                         for i, t in enumerate(UR5E_HOME):
                             self.data.ctrl[self.actuator_ids[i]] = t
+
+                    # ── Gripper control (always active) ───────
+                    self.data.ctrl[self.gripper_actuator_id] = \
+                        255.0 if self.gripper_closed else 0.0
 
                     # ── Step physics ──────────────────────────
                     mujoco.mj_step(self.model, self.data)
