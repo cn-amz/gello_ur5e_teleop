@@ -251,7 +251,8 @@ def test_capture_cli_orchestrates_selected_camera_sampler_and_save():
         def connect_gello(self):
             events.append("gello_connect")
 
-        def run(self, auxiliary_key_handler=None, auxiliary_tick_handler=None):
+        def run(self, auxiliary_key_handler=None, auxiliary_tick_handler=None,
+                auxiliary_shutdown_handler=None):
             events.append("run")
             auxiliary_key_handler(83)
             auxiliary_tick_handler({
@@ -261,6 +262,7 @@ def test_capture_cli_orchestrates_selected_camera_sampler_and_save():
                 "gripper_ctrl": 255.0,
                 "engaged": True,
             })
+            auxiliary_shutdown_handler()
 
     class FakeStream:
         def __init__(self, on_frame):
@@ -369,8 +371,10 @@ def test_capture_cli_finalizes_session_when_camera_cleanup_fails():
         def connect_gello(self):
             pass
 
-        def run(self, auxiliary_key_handler=None, auxiliary_tick_handler=None):
+        def run(self, auxiliary_key_handler=None, auxiliary_tick_handler=None,
+                auxiliary_shutdown_handler=None):
             events.append("run")
+            auxiliary_shutdown_handler()
 
     class FailingStopStream:
         def start(self):
@@ -483,7 +487,7 @@ def test_capture_setup_failure_stops_producers_before_connections():
     try:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "capture"
-            with redirect_stderr(io.StringIO()):
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
                 status = capture_main([
                     "--mode", "eye-in-hand",
                     "--camera", "d435i",
@@ -509,6 +513,172 @@ def test_capture_setup_failure_stops_producers_before_connections():
         "gello_disconnect",
     ]
     assert isinstance(manifest["ended_at_ns"], int)
+
+
+def test_capture_pre_loop_failure_stops_producers_before_connections():
+    """Viewer startup failure must not leak or disconnect beneath producers."""
+    events = []
+    gello_teleop = _import_gello_teleop_without_hardware()
+    from data_collection import recorder as recorder_module
+
+    class Backend:
+        name = "mirror"
+        is_real = False
+        robot = object()
+        gripper = object()
+
+        def connect(self):
+            events.append("backend_connect")
+
+        def close(self):
+            events.append("backend_close")
+
+        def status_line(self):
+            return ""
+
+    class Gello:
+        def disconnect(self):
+            events.append("gello_disconnect")
+
+    teleop = gello_teleop.GelloTeleop.__new__(gello_teleop.GelloTeleop)
+    teleop.backend = Backend()
+    teleop.gello = Gello()
+    teleop.gello_connected = False
+    teleop.data = types.SimpleNamespace(qpos=np.zeros(6))
+    teleop.joint_qpos_ids = list(range(6))
+    teleop.model = object()
+    teleop.headless = False
+    teleop.prev_angles = None
+    teleop.gripper_closed = False
+    teleop.viewer = None
+    teleop._print_banner = lambda *args: None
+
+    def connect_gello():
+        events.append("gello_connect")
+        teleop.gello_connected = True
+
+    teleop.connect_gello = connect_gello
+
+    def construct_teleop(*, target):
+        events.append(("teleop", target))
+        return teleop
+
+    def fail_viewer_launch(*args, **kwargs):
+        events.append("viewer_launch")
+        raise RuntimeError("viewer failed before loop")
+
+    class FakeStream:
+        def start(self):
+            events.append("stream_start")
+            return {}
+
+        def stop(self):
+            events.append("stream_stop")
+
+    class FakeSampler:
+        def __init__(self, robot, gripper):
+            assert robot is Backend.robot
+            assert gripper is Backend.gripper
+
+        def start(self):
+            events.append("sampler_start")
+
+        def stop(self):
+            events.append("sampler_stop")
+
+    original_teleop = gello_teleop.GelloTeleop
+    original_sampler = recorder_module.HardwareStateSampler
+    original_camera_factory = capture_module.start_selected_camera
+    original_viewer_launch = getattr(
+        gello_teleop.mujoco.viewer,
+        "launch_passive",
+        None,
+    )
+    gello_teleop.GelloTeleop = construct_teleop
+    recorder_module.HardwareStateSampler = FakeSampler
+    capture_module.start_selected_camera = (
+        lambda camera, on_frame: FakeStream()
+    )
+    gello_teleop.mujoco.viewer.launch_passive = fail_viewer_launch
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "capture"
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                status = capture_main([
+                    "--mode", "eye-in-hand",
+                    "--camera", "d435i",
+                    "--output", str(output),
+                ])
+            manifest = json.loads(
+                (output / "session.json").read_text(encoding="utf-8")
+            )
+    finally:
+        gello_teleop.GelloTeleop = original_teleop
+        recorder_module.HardwareStateSampler = original_sampler
+        capture_module.start_selected_camera = original_camera_factory
+        if original_viewer_launch is None:
+            delattr(gello_teleop.mujoco.viewer, "launch_passive")
+        else:
+            gello_teleop.mujoco.viewer.launch_passive = original_viewer_launch
+
+    assert status == 1
+    assert events == [
+        ("teleop", "mirror"),
+        "backend_connect",
+        "gello_connect",
+        "stream_start",
+        "sampler_start",
+        "viewer_launch",
+        "stream_stop",
+        "sampler_stop",
+        "backend_close",
+        "gello_disconnect",
+    ]
+    assert isinstance(manifest["ended_at_ns"], int)
+
+
+def test_shutdown_disengages_before_auxiliary_producers_and_connections():
+    """Resource cleanup must not delay stop or outlive connection closure."""
+    events = []
+    gello_teleop = _import_gello_teleop_without_hardware()
+
+    class Backend:
+        def disengage(self):
+            events.append("disengage")
+
+        def status_line(self):
+            events.append("status")
+            return ""
+
+        def close(self):
+            events.append("backend_close")
+
+    class Gello:
+        def disconnect(self):
+            events.append("gello_disconnect")
+
+    teleop = gello_teleop.GelloTeleop.__new__(gello_teleop.GelloTeleop)
+    teleop.backend = Backend()
+    teleop.gello = Gello()
+    teleop.gello_connected = True
+    teleop.stop_recording = lambda: events.append("built_in_producers_stop")
+
+    with redirect_stdout(io.StringIO()):
+        teleop._shutdown(
+            True,
+            auxiliary_shutdown_handler=lambda: events.append(
+                "auxiliary_producers_stop"
+            ),
+        )
+
+    assert events == [
+        "disengage",
+        "built_in_producers_stop",
+        "auxiliary_producers_stop",
+        "status",
+        "backend_close",
+        "gello_disconnect",
+    ]
 
 
 def _import_gello_teleop_without_hardware():
@@ -561,9 +731,10 @@ def _run_viewer_keys(keys, auxiliary_key_handler):
     teleop.engage_params = lambda: (0.1, 1.0, False)
     teleop._print_banner = lambda *args: None
     teleop.attach_viewer = lambda viewer: None
+    teleop._shutdown = lambda engaged, auxiliary_shutdown_handler=None: None
 
     def observe_loop(flags, threshold, ramp_time, auto_allowed,
-                     auxiliary_tick_handler=None):
+                     auxiliary_tick_handler=None, shutdown_handler=None):
         observed["engage"] = flags["engage"]
 
     teleop._loop = observe_loop
@@ -700,6 +871,8 @@ def main():
     test_capture_cli_orchestrates_selected_camera_sampler_and_save()
     test_capture_cli_finalizes_session_when_camera_cleanup_fails()
     test_capture_setup_failure_stops_producers_before_connections()
+    test_capture_pre_loop_failure_stops_producers_before_connections()
+    test_shutdown_disengages_before_auxiliary_producers_and_connections()
     test_auxiliary_key_hook_preserves_space_engagement()
     test_failing_auxiliary_key_hook_is_disabled_without_stopping_native_keys()
     test_auxiliary_tick_hook_receives_fresh_control_state()

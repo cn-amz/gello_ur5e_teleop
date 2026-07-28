@@ -465,7 +465,8 @@ class GelloTeleop:
 
     # ── Main Loop ────────────────────────────────────────────────
 
-    def run(self, auxiliary_key_handler=None, auxiliary_tick_handler=None):
+    def run(self, auxiliary_key_handler=None, auxiliary_tick_handler=None,
+            auxiliary_shutdown_handler=None):
         """Launch the viewer (if any) + teleop loop.
 
         Phases:
@@ -476,51 +477,63 @@ class GelloTeleop:
 
         ESC (or 'x' in headless mode) returns to WAITING at any time.
         """
-        # Reset the simulation to home. In real/mirror mode this only sets
-        # the preview; the physical arm is never moved to home by this code.
-        self.data.qpos[self.joint_qpos_ids] = UR5E_HOME
-        mujoco.mj_forward(self.model, self.data)
+        shutdown_complete = False
 
-        threshold, ramp_time, auto_allowed = self.engage_params()
+        def shutdown(engaged):
+            nonlocal shutdown_complete
+            if shutdown_complete:
+                return
+            shutdown_complete = True
+            self._shutdown(engaged, auxiliary_shutdown_handler)
 
-        # Mutable flags, set from the viewer thread or the input thread
-        flags = {"engage": False, "disengage": False, "gripper": False,
-                 "camera": False, "quit": False}
+        try:
+            # Reset the simulation to home. In real/mirror mode this only
+            # sets the preview; the physical arm is never moved to home.
+            self.data.qpos[self.joint_qpos_ids] = UR5E_HOME
+            mujoco.mj_forward(self.model, self.data)
 
-        def key_callback(keycode: int):
-            nonlocal auxiliary_key_handler
-            if keycode == 32:               # SPACE
-                flags["engage"] = True
-            elif keycode in (256, 88, 120):  # ESC / X / x
-                flags["disengage"] = True
-            elif keycode in (71, 103):      # G / g
-                flags["gripper"] = True
-            elif keycode in (67, 99):       # C / c
-                flags["camera"] = True
-            elif auxiliary_key_handler is not None:
-                try:
-                    auxiliary_key_handler(keycode)
-                except Exception as exc:
-                    print(f"\n[Teleop] Auxiliary key handler disabled: {exc}")
-                    auxiliary_key_handler = None
+            threshold, ramp_time, auto_allowed = self.engage_params()
 
-        self._print_banner(threshold, ramp_time, auto_allowed)
+            # Mutable flags, set from the viewer thread or the input thread
+            flags = {"engage": False, "disengage": False, "gripper": False,
+                     "camera": False, "quit": False}
 
-        if self.headless:
-            self._start_stdin_thread(flags)
-            self._loop(flags, threshold, ramp_time, auto_allowed,
-                       auxiliary_tick_handler)
-        else:
-            with mujoco.viewer.launch_passive(
-                self.model, self.data,
-                show_left_ui=True, show_right_ui=True,
-                key_callback=key_callback,
-            ) as viewer:
-                self.attach_viewer(viewer)
-                self.backend.attach_viewer(viewer)
-                viewer.sync()
+            def key_callback(keycode: int):
+                nonlocal auxiliary_key_handler
+                if keycode == 32:               # SPACE
+                    flags["engage"] = True
+                elif keycode in (256, 88, 120):  # ESC / X / x
+                    flags["disengage"] = True
+                elif keycode in (71, 103):      # G / g
+                    flags["gripper"] = True
+                elif keycode in (67, 99):       # C / c
+                    flags["camera"] = True
+                elif auxiliary_key_handler is not None:
+                    try:
+                        auxiliary_key_handler(keycode)
+                    except Exception as exc:
+                        print(f"\n[Teleop] Auxiliary key handler disabled: {exc}")
+                        auxiliary_key_handler = None
+
+            self._print_banner(threshold, ramp_time, auto_allowed)
+
+            if self.headless:
+                self._start_stdin_thread(flags)
                 self._loop(flags, threshold, ramp_time, auto_allowed,
-                           auxiliary_tick_handler)
+                           auxiliary_tick_handler, shutdown)
+            else:
+                with mujoco.viewer.launch_passive(
+                    self.model, self.data,
+                    show_left_ui=True, show_right_ui=True,
+                    key_callback=key_callback,
+                ) as viewer:
+                    self.attach_viewer(viewer)
+                    self.backend.attach_viewer(viewer)
+                    viewer.sync()
+                    self._loop(flags, threshold, ramp_time, auto_allowed,
+                               auxiliary_tick_handler, shutdown)
+        finally:
+            shutdown(False)
 
     def _print_banner(self, threshold, ramp_time, auto_allowed):
         print("\n" + "=" * 60)
@@ -561,7 +574,7 @@ class GelloTeleop:
         threading.Thread(target=reader, daemon=True).start()
 
     def _loop(self, flags, threshold, ramp_time, auto_allowed,
-              auxiliary_tick_handler=None):
+              auxiliary_tick_handler=None, shutdown_handler=None):
         engaged = False
         if not self.backend.is_real and not self.gello_connected:
             engaged = True          # sim with no hardware: nothing to wait for
@@ -777,7 +790,10 @@ class GelloTeleop:
         except KeyboardInterrupt:
             print("\n[Teleop] Interrupted.")
         finally:
-            self._shutdown(engaged)
+            if shutdown_handler is None:
+                self._shutdown(engaged)
+            else:
+                shutdown_handler(engaged)
 
     def _toggle_camera(self):
         if self.viewer is None:
@@ -790,7 +806,7 @@ class GelloTeleop:
             self.viewer.cam.fixedcamid = self.d435i_camera_id
             print("\n[Camera] D435i RGB-D view")
 
-    def _shutdown(self, engaged):
+    def _shutdown(self, engaged, auxiliary_shutdown_handler=None):
         """Every exit path stops the robot, then releases both buses."""
         try:
             if engaged:
@@ -801,6 +817,11 @@ class GelloTeleop:
             self.stop_recording()
         except Exception as exc:
             print(f"[Record] Shutdown failed: {exc}")
+        if auxiliary_shutdown_handler is not None:
+            try:
+                auxiliary_shutdown_handler()
+            except Exception as exc:
+                print(f"[Teleop] Auxiliary shutdown handler failed: {exc}")
         status = ""
         try:
             status = self.backend.status_line()

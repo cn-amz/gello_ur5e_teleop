@@ -245,8 +245,37 @@ def main(argv=None):
     stream = None
     state_sampler = None
     writer = None
-    run_started = False
+    run_called = False
+    capture_cleanup_complete = False
     status = 0
+
+    def stop_capture_resources() -> None:
+        nonlocal capture_cleanup_complete, status
+        if capture_cleanup_complete:
+            return
+        capture_cleanup_complete = True
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception as exc:
+                status = 1
+                print(f"[Calibration] Camera cleanup failed: {exc}",
+                      file=sys.stderr)
+        if state_sampler is not None:
+            try:
+                state_sampler.stop()
+            except Exception as exc:
+                status = 1
+                print(f"[Calibration] Sampler cleanup failed: {exc}",
+                      file=sys.stderr)
+        if writer is not None:
+            try:
+                finalize_session(writer)
+            except Exception as exc:
+                status = 1
+                print(f"[Calibration] Session finalization failed: {exc}",
+                      file=sys.stderr)
+
     try:
         teleop = GelloTeleop(target="mirror")
         teleop.connect_backend()
@@ -285,37 +314,18 @@ def main(argv=None):
             if result != "no save requested":
                 print(f"[Calibration] {result}")
 
-        run_started = True
+        run_called = True
         teleop.run(
             auxiliary_key_handler=handle_key,
             auxiliary_tick_handler=handle_tick,
+            auxiliary_shutdown_handler=stop_capture_resources,
         )
     except Exception as exc:
         status = 1
         print(f"[Calibration] Capture failed: {exc}", file=sys.stderr)
     finally:
-        if stream is not None:
-            try:
-                stream.stop()
-            except Exception as exc:
-                status = 1
-                print(f"[Calibration] Camera cleanup failed: {exc}",
-                      file=sys.stderr)
-        if state_sampler is not None:
-            try:
-                state_sampler.stop()
-            except Exception as exc:
-                status = 1
-                print(f"[Calibration] Sampler cleanup failed: {exc}",
-                      file=sys.stderr)
-        if writer is not None:
-            try:
-                finalize_session(writer)
-            except Exception as exc:
-                status = 1
-                print(f"[Calibration] Session finalization failed: {exc}",
-                      file=sys.stderr)
-        if teleop is not None and not run_started:
+        stop_capture_resources()
+        if teleop is not None and not run_called:
             _close_before_run(teleop)
     return status
 
