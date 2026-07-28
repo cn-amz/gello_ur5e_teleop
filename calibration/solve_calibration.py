@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -10,7 +11,29 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from calibration.common import object_points, validate_checkerboard_metadata
+from calibration.common import (
+    diversity_report,
+    invert_transform,
+    object_points,
+    rotation_span_deg,
+    transform_distance,
+    validate_checkerboard_metadata,
+)
+
+
+METHODS = {
+    "park": cv2.CALIB_HAND_EYE_PARK,
+    "horaud": cv2.CALIB_HAND_EYE_HORAUD,
+}
+
+
+@dataclass(frozen=True)
+class EyeToHandResult:
+    """One fixed-camera solution and its per-sample consistency evidence."""
+
+    base_T_camera: np.ndarray
+    tcp_T_board: np.ndarray
+    residuals: list[dict[str, float]]
 
 
 def _read_completion_json(path: Path) -> dict[str, Any]:
@@ -160,3 +183,174 @@ def estimate_board_poses(
         pose[:3, 3] = translation_vector.reshape(3)
         poses.append(pose)
     return poses
+
+
+def _handeye(
+    base_T_tcp: Sequence[np.ndarray],
+    camera_T_board: Sequence[np.ndarray],
+    method: int,
+) -> np.ndarray:
+    if len(base_T_tcp) != len(camera_T_board):
+        raise ValueError("TCP and board pose counts must match")
+    if len(base_T_tcp) < 15:
+        raise ValueError("at least 15 samples are required")
+    if rotation_span_deg(base_T_tcp) < 20.0:
+        raise ValueError("TCP rotational span must be at least 20 degrees")
+    rotation, translation = cv2.calibrateHandEye(
+        [transform[:3, :3] for transform in base_T_tcp],
+        [transform[:3, 3] for transform in base_T_tcp],
+        [transform[:3, :3] for transform in camera_T_board],
+        [transform[:3, 3] for transform in camera_T_board],
+        method=method,
+    )
+    tcp_T_camera = np.eye(4)
+    tcp_T_camera[:3, :3] = rotation
+    tcp_T_camera[:3, 3] = translation.reshape(3)
+    if (
+        not np.isfinite(tcp_T_camera).all()
+        or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6)
+        or not np.isclose(np.linalg.det(rotation), 1.0, atol=1e-6)
+    ):
+        raise ValueError("hand-eye solution is invalid; poses are underconstrained")
+    return tcp_T_camera
+
+
+def solve_eye_in_hand(
+    base_T_tcp: Sequence[np.ndarray],
+    camera_T_board: Sequence[np.ndarray],
+) -> dict[str, np.ndarray]:
+    """Recover ``tcp_T_camera`` with both required hand-eye methods."""
+    return {
+        name: _handeye(base_T_tcp, camera_T_board, method)
+        for name, method in METHODS.items()
+    }
+
+
+def _average_fixed_camera_candidates(candidates: Sequence[np.ndarray]) -> np.ndarray:
+    rotation_sum = sum(candidate[:3, :3] for candidate in candidates)
+    left, _, right_transpose = np.linalg.svd(rotation_sum)
+    correction = np.eye(3)
+    correction[2, 2] = np.linalg.det(left @ right_transpose)
+    average = np.eye(4)
+    average[:3, :3] = left @ correction @ right_transpose
+    average[:3, 3] = np.mean(
+        [candidate[:3, 3] for candidate in candidates], axis=0
+    )
+    return average
+
+
+def solve_eye_to_hand(
+    base_T_tcp: Sequence[np.ndarray],
+    external_T_board: Sequence[np.ndarray],
+) -> dict[str, EyeToHandResult]:
+    """Recover a fixed ``base_T_camera`` through the moving board transform."""
+    # OpenCV forms the relative AX=XB pairs internally.  Supplying
+    # board_T_external makes base_T_tcp @ X @ board_T_external constant, so
+    # the returned X is tcp_T_board rather than a fictitious moving camera.
+    board_T_external = [
+        invert_transform(camera_T_board) for camera_T_board in external_T_board
+    ]
+    results = {}
+    for name, method in METHODS.items():
+        tcp_T_board = _handeye(base_T_tcp, board_T_external, method)
+        candidates = [
+            tcp @ tcp_T_board @ invert_transform(camera_T_board)
+            for tcp, camera_T_board in zip(base_T_tcp, external_T_board)
+        ]
+        base_T_camera = _average_fixed_camera_candidates(candidates)
+        residuals = []
+        for candidate in candidates:
+            translation, degrees = transform_distance(candidate, base_T_camera)
+            residuals.append(
+                {"translation_m": translation, "rotation_deg": degrees}
+            )
+        results[name] = EyeToHandResult(
+            base_T_camera=base_T_camera,
+            tcp_T_board=tcp_T_board,
+            residuals=residuals,
+        )
+    return results
+
+
+def _transform_name_inverse(name: str) -> str:
+    try:
+        parent, child = name.split("_T_", maxsplit=1)
+    except ValueError as exc:
+        raise ValueError("result transform must use parent_T_child notation") from exc
+    if not parent or not child:
+        raise ValueError("result transform must use parent_T_child notation")
+    return f"{child}_T_{parent}"
+
+
+def write_result(
+    path: str | Path,
+    *,
+    camera_matrix: np.ndarray,
+    distortion: np.ndarray,
+    image_size: Sequence[int],
+    rms_reprojection_error: float,
+    per_image_reprojection_errors: Sequence[float],
+    extrinsics: Mapping[str, np.ndarray | EyeToHandResult],
+    result_transform: str,
+    base_T_tcp: Sequence[np.ndarray],
+    session_metadata: Mapping[str, Any],
+) -> Path:
+    """Write complete intrinsic, extrinsic, and quality evidence as JSON."""
+    if set(extrinsics) != set(METHODS):
+        raise ValueError("extrinsics must contain exactly park and horaud")
+    sample_count = len(base_T_tcp)
+    if len(per_image_reprojection_errors) != sample_count:
+        raise ValueError("per-image reprojection errors must match the sample count")
+    inverse_transform = _transform_name_inverse(result_transform)
+    method_payloads = {}
+    forward_matrices = {}
+    for name in METHODS:
+        result = extrinsics[name]
+        if isinstance(result, EyeToHandResult):
+            forward = result.base_T_camera
+            residuals = result.residuals
+            if len(residuals) != sample_count:
+                raise ValueError("fixed-camera residuals must match the sample count")
+            tcp_T_board = result.tcp_T_board.tolist()
+        else:
+            forward = np.asarray(result, dtype=np.float64)
+            residuals = []
+            tcp_T_board = None
+        forward_matrices[name] = forward
+        method_payload = {
+            "transform": result_transform,
+            "matrix": forward.tolist(),
+            "inverse_transform": inverse_transform,
+            "inverse_matrix": invert_transform(forward).tolist(),
+            "residuals": residuals,
+        }
+        if tcp_T_board is not None:
+            method_payload["tcp_T_board"] = tcp_T_board
+        method_payloads[name] = method_payload
+    disagreement_translation, disagreement_degrees = transform_distance(
+        forward_matrices["park"], forward_matrices["horaud"]
+    )
+    output = {
+        "camera_matrix": np.asarray(camera_matrix, dtype=np.float64).tolist(),
+        "distortion": np.asarray(distortion, dtype=np.float64).reshape(-1).tolist(),
+        "image_size": [int(value) for value in image_size],
+        "rms_reprojection_error": float(rms_reprojection_error),
+        "per_image_reprojection_errors": [
+            float(value) for value in per_image_reprojection_errors
+        ],
+        "sample_count": sample_count,
+        "input_session": dict(session_metadata),
+        "result_transform": result_transform,
+        "methods": method_payloads,
+        "method_disagreement": {
+            "translation_m": disagreement_translation,
+            "rotation_deg": disagreement_degrees,
+        },
+        "diversity": diversity_report(base_T_tcp),
+    }
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as stream:
+        json.dump(output, stream, indent=2)
+        stream.write("\n")
+    return output_path
