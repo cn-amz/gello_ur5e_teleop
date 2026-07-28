@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image
 
 from calibration.common import (
+    CHECKERBOARD_INNER_CORNERS,
     diversity_report,
     invert_transform,
     object_points,
@@ -73,6 +74,17 @@ def _corners(sample: Mapping[str, Any]) -> np.ndarray:
     return corners
 
 
+def _detect_corners_from_image(image_path: Path) -> np.ndarray:
+    """Detect the real board offline; failed detections are discarded."""
+    image = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        raise ValueError(f"sample image is missing or unreadable: {image_path}")
+    found, corners = cv2.findChessboardCornersSB(image, CHECKERBOARD_INNER_CORNERS)
+    if not found:
+        raise ValueError("checkerboard not found")
+    return corners.reshape(-1, 2).astype(float)
+
+
 def _calibration_inputs(samples: Sequence[Mapping[str, Any]]) -> tuple[list[np.ndarray], list[np.ndarray], tuple[int, int]]:
     if not samples:
         raise ValueError("cannot calibrate an empty session")
@@ -96,7 +108,8 @@ def load_completed_session(path: str | Path) -> tuple[dict[str, Any], list[dict[
     """Load only complete samples whose image and board metadata are valid."""
     root = Path(path)
     manifest = _read_completion_json(root / "session.json")
-    validate_checkerboard_metadata(manifest)
+    # Old captures may carry the superseded 12×9-inner-corner metadata.
+    # Raw PNG is authoritative: detect the actual 11×8 inner corners below.
     try:
         sample_count = manifest["sample_count"]
     except KeyError as exc:
@@ -130,8 +143,15 @@ def load_completed_session(path: str | Path) -> tuple[dict[str, Any], list[dict[
         sample_size = _image_size(sample.get("image_size"), name="sample")
         if actual_size != manifest_size or sample_size != manifest_size:
             raise ValueError("image dimensions must match the manifest")
+        if "corners" not in sample:
+            try:
+                sample["corners"] = _detect_corners_from_image(image_path).tolist()
+            except ValueError:
+                continue
         _corners(sample)
         samples.append(sample)
+    if not samples:
+        raise ValueError("no saved image contains the required 11x8 inner-corner board")
     return manifest, samples
 
 

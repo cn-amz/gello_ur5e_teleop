@@ -13,7 +13,8 @@ import numpy as np
 from PIL import Image
 
 
-CHECKERBOARD_INNER_CORNERS = (12, 9)
+# Physical board has 12×9 squares, therefore OpenCV sees 11×8 inner corners.
+CHECKERBOARD_INNER_CORNERS = (11, 8)
 SQUARE_LENGTH_M = 0.010
 _MODE_CAMERAS = {"eye-in-hand": "d435i", "eye-to-hand": "external"}
 
@@ -237,6 +238,16 @@ class CalibrationSessionWriter:
             "sample_count": 0,
         }
         _write_json_atomic(root_path / "session.json", manifest)
+        return cls(root_path, manifest)
+
+    @classmethod
+    def open_existing(cls, root: str | Path, *, mode: str, camera: str) -> "CalibrationSessionWriter":
+        root_path = Path(root)
+        manifest = json.loads((root_path / "session.json").read_text(encoding="utf-8"))
+        if manifest.get("mode") != mode or manifest.get("camera") != camera:
+            raise ValueError("existing session mode/camera does not match this capture")
+        if not (root_path / "images").is_dir() or not (root_path / "samples").is_dir():
+            raise ValueError("existing session directories are incomplete")
         return cls(root_path, manifest)
 
     def write_sample(self, image: Any, sample_payload: Mapping[str, Any]) -> Path:

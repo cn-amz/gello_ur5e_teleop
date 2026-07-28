@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -67,6 +68,49 @@ class LatestFrameCache:
             }
 
 
+class CalibrationPreview:
+    """Independent selected-camera preview; never participates in teleop keys."""
+
+    def __init__(self, cache: LatestFrameCache, capture: "CalibrationCapture"):
+        self.cache, self.capture = cache, capture
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="calibration-preview")
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            cv2.namedWindow("Calibration preview", cv2.WINDOW_NORMAL)
+            while not self._stop.is_set():
+                frame = self.cache.latest()
+                if frame is not None:
+                    image = cv2.cvtColor(frame["rgb"], cv2.COLOR_RGB2BGR)
+                    corners = detect_checkerboard(frame["rgb"])
+                    label = ("checkerboard OK" if corners is not None
+                             else "checkerboard not found")
+                    color = (0, 220, 0) if corners is not None else (0, 0, 255)
+                    cv2.putText(image, label, (12, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.75, color, 2)
+                    cv2.putText(image, "terminal: s=save, q=quit", (12, 60),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 0), 2)
+                    cv2.imshow("Calibration preview", image)
+                    cv2.waitKey(1)
+                self._stop.wait(0.03)
+        except Exception as exc:
+            print(f"[Calibration] Preview disabled: {exc}", file=sys.stderr)
+        finally:
+            try: cv2.destroyWindow("Calibration preview")
+            except Exception: pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
 def _finite_vector(state: Mapping[str, Any], name: str) -> np.ndarray | None:
     try:
         value = np.asarray(state[name], dtype=np.float64)
@@ -124,19 +168,6 @@ class CalibrationCapture:
         if frame is None:
             return "rejected: no frame"
         rgb = frame["rgb"]
-        try:
-            corners = detect_checkerboard(rgb)
-        except cv2.error:
-            return "rejected: invalid frame"
-        if corners is None or corners.shape != (np.prod(CHECKERBOARD_INNER_CORNERS), 2):
-            return "rejected: checkerboard not found"
-        try:
-            sharpness = blur_score(rgb)
-        except cv2.error:
-            return "rejected: invalid frame"
-        if sharpness < self.min_sharpness:
-            return "rejected: blurry"
-
         if not isinstance(state, Mapping):
             return "rejected: invalid state"
         q_rad = _finite_vector(state, "q_rad")
@@ -154,14 +185,13 @@ class CalibrationCapture:
         if float(np.max(np.abs(qd_rad_s))) > self.max_joint_speed:
             return "rejected: moving"
 
-        self.writer.write_sample(rgb, {
+        path = self.writer.write_sample(rgb, {
             "q_rad": q_rad,
             "qd_rad_s": qd_rad_s,
             "tcp_pose": tcp_pose,
             "host_timestamp_ns": state_timestamp,
-            "corners": corners,
         })
-        return "saved"
+        return f"saved: {path.as_posix()} (sample {path.stem})"
 
 
 def start_selected_camera(
@@ -200,6 +230,8 @@ def parse_args(argv=None):
         required=True,
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--resume", action="store_true",
+                        help="append samples to an existing matching session")
     return parser.parse_args(argv)
 
 
@@ -244,6 +276,7 @@ def main(argv=None):
     teleop = None
     stream = None
     state_sampler = None
+    preview = None
     writer = None
     run_called = False
     capture_cleanup_complete = False
@@ -261,6 +294,8 @@ def main(argv=None):
                 status = 1
                 print(f"[Calibration] Camera cleanup failed: {exc}",
                       file=sys.stderr)
+        if preview is not None:
+            preview.stop()
         if state_sampler is not None:
             try:
                 state_sampler.stop()
@@ -284,18 +319,19 @@ def main(argv=None):
         frame_cache = LatestFrameCache()
         stream = start_selected_camera(args.camera, frame_cache.update)
         camera_metadata = stream.start()
-        writer = CalibrationSessionWriter.create(
-            args.output,
-            mode=args.mode,
-            camera=args.camera,
-            camera_metadata=camera_metadata,
-        )
+        writer = (CalibrationSessionWriter.open_existing(
+            args.output, mode=args.mode, camera=args.camera)
+            if args.resume else CalibrationSessionWriter.create(
+                args.output, mode=args.mode, camera=args.camera,
+                camera_metadata=camera_metadata))
         capture = CalibrationCapture(
             writer,
             min_sharpness=20.0,
             max_joint_speed=0.02,
             frame_cache=frame_cache,
         )
+        preview = CalibrationPreview(frame_cache, capture)
+        preview.start()
         state_sampler = HardwareStateSampler(
             teleop.backend.robot,
             teleop.backend.gripper,
@@ -305,6 +341,21 @@ def main(argv=None):
         def handle_key(keycode: int) -> None:
             if keycode in (83, 115):  # S / s
                 capture.request_save()
+
+        def terminal_commands() -> None:
+            print("[Calibration] Terminal commands: s = save sample, q = quit")
+            for line in sys.stdin:
+                command = line.strip().lower()
+                if command == "s":
+                    capture.request_save()
+                elif command == "q":
+                    # Raise the same orderly shutdown path as Ctrl+C in the
+                    # teleop loop; no direct robot command is issued here.
+                    os.kill(os.getpid(), 2)
+                    return
+
+        threading.Thread(target=terminal_commands, daemon=True,
+                         name="calibration-terminal").start()
 
         def handle_tick(state: dict[str, Any]) -> None:
             del state
