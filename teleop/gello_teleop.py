@@ -465,7 +465,7 @@ class GelloTeleop:
 
     # ── Main Loop ────────────────────────────────────────────────
 
-    def run(self):
+    def run(self, auxiliary_key_handler=None, auxiliary_tick_handler=None):
         """Launch the viewer (if any) + teleop loop.
 
         Phases:
@@ -488,6 +488,7 @@ class GelloTeleop:
                  "camera": False, "quit": False}
 
         def key_callback(keycode: int):
+            nonlocal auxiliary_key_handler
             if keycode == 32:               # SPACE
                 flags["engage"] = True
             elif keycode in (256, 88, 120):  # ESC / X / x
@@ -496,12 +497,19 @@ class GelloTeleop:
                 flags["gripper"] = True
             elif keycode in (67, 99):       # C / c
                 flags["camera"] = True
+            elif auxiliary_key_handler is not None:
+                try:
+                    auxiliary_key_handler(keycode)
+                except Exception as exc:
+                    print(f"\n[Teleop] Auxiliary key handler disabled: {exc}")
+                    auxiliary_key_handler = None
 
         self._print_banner(threshold, ramp_time, auto_allowed)
 
         if self.headless:
             self._start_stdin_thread(flags)
-            self._loop(flags, threshold, ramp_time, auto_allowed)
+            self._loop(flags, threshold, ramp_time, auto_allowed,
+                       auxiliary_tick_handler)
         else:
             with mujoco.viewer.launch_passive(
                 self.model, self.data,
@@ -511,7 +519,8 @@ class GelloTeleop:
                 self.attach_viewer(viewer)
                 self.backend.attach_viewer(viewer)
                 viewer.sync()
-                self._loop(flags, threshold, ramp_time, auto_allowed)
+                self._loop(flags, threshold, ramp_time, auto_allowed,
+                           auxiliary_tick_handler)
 
     def _print_banner(self, threshold, ramp_time, auto_allowed):
         print("\n" + "=" * 60)
@@ -551,7 +560,8 @@ class GelloTeleop:
 
         threading.Thread(target=reader, daemon=True).start()
 
-    def _loop(self, flags, threshold, ramp_time, auto_allowed):
+    def _loop(self, flags, threshold, ramp_time, auto_allowed,
+              auxiliary_tick_handler=None):
         engaged = False
         if not self.backend.is_real and not self.gello_connected:
             engaged = True          # sim with no hardware: nothing to wait for
@@ -733,6 +743,19 @@ class GelloTeleop:
                                   gripper_ctrl, engaged)
 
                 self.backend.sync_view()
+
+                if auxiliary_tick_handler is not None:
+                    try:
+                        auxiliary_tick_handler({
+                            "phase": phase,
+                            "gello_angles": gello_angles,
+                            "requested_q": requested_q,
+                            "gripper_ctrl": gripper_ctrl,
+                            "engaged": engaged,
+                        })
+                    except Exception as exc:
+                        print(f"\n[Teleop] Auxiliary tick handler disabled: {exc}")
+                        auxiliary_tick_handler = None
 
                 dt = time.time() - t0
                 # The RTDE watchdog shuts the control script down when input

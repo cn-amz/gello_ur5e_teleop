@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable, Mapping
+import json
+from pathlib import Path
+import sys
 import threading
+import time
 from typing import Any
+from uuid import uuid4
 
 import cv2
 import numpy as np
 
-from calibration.common import CHECKERBOARD_INNER_CORNERS, CalibrationSessionWriter
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from calibration.common import (
+    CHECKERBOARD_INNER_CORNERS,
+    CalibrationSessionWriter,
+    validate_mode_camera,
+)
 
 
 def detect_checkerboard(rgb: np.ndarray) -> np.ndarray | None:
@@ -100,7 +114,7 @@ class CalibrationCapture:
         """Signal a save for later processing; safe for a viewer key callback."""
         self._save_requested.set()
 
-    def consume_save_request(self, state: Mapping[str, Any]) -> str:
+    def consume_save_request(self, state: Mapping[str, Any] | None) -> str:
         """Validate one pending request and publish a complete image/sample pair."""
         if not self._save_requested.is_set():
             return "no save requested"
@@ -123,6 +137,8 @@ class CalibrationCapture:
         if sharpness < self.min_sharpness:
             return "rejected: blurry"
 
+        if not isinstance(state, Mapping):
+            return "rejected: invalid state"
         q_rad = _finite_vector(state, "q_rad")
         qd_rad_s = _finite_vector(state, "qd_rad_s")
         tcp_pose = _finite_vector(state, "tcp_pose")
@@ -167,3 +183,142 @@ def start_selected_camera(
             external_constructor = ExternalCameraStream
         return external_constructor(on_frame)
     raise ValueError(f"unknown camera: {camera}")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Capture checkerboard samples during GELLO teleoperation",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("eye-in-hand", "eye-to-hand"),
+        required=True,
+    )
+    parser.add_argument(
+        "--camera",
+        choices=("d435i", "external"),
+        required=True,
+    )
+    parser.add_argument("--output", type=Path, required=True)
+    return parser.parse_args(argv)
+
+
+def finalize_session(writer: CalibrationSessionWriter) -> None:
+    """Atomically mark a capture session complete after all producers stop."""
+    manifest_path = writer.root / "session.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["ended_at_ns"] = time.time_ns()
+    temporary = manifest_path.with_name(
+        f".{manifest_path.name}.{uuid4().hex}.tmp"
+    )
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(manifest, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    temporary.replace(manifest_path)
+
+
+def _close_before_run(teleop: Any) -> None:
+    """Release connections when setup fails before run() owns shutdown."""
+    try:
+        teleop.backend.close()
+    except Exception as exc:
+        print(f"[Calibration] Backend cleanup failed: {exc}", file=sys.stderr)
+    if getattr(teleop, "gello_connected", False):
+        try:
+            teleop.gello.disconnect()
+        except Exception as exc:
+            print(f"[Calibration] GELLO cleanup failed: {exc}", file=sys.stderr)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        validate_mode_camera(args.mode, args.camera)
+    except ValueError as exc:
+        print(f"[Calibration] {exc}", file=sys.stderr)
+        return 2
+
+    from data_collection.recorder import HardwareStateSampler
+    from teleop.gello_teleop import GelloTeleop
+
+    teleop = None
+    stream = None
+    state_sampler = None
+    writer = None
+    run_started = False
+    status = 0
+    try:
+        teleop = GelloTeleop(target="mirror")
+        teleop.connect_backend()
+        teleop.connect_gello()
+
+        frame_cache = LatestFrameCache()
+        stream = start_selected_camera(args.camera, frame_cache.update)
+        camera_metadata = stream.start()
+        writer = CalibrationSessionWriter.create(
+            args.output,
+            mode=args.mode,
+            camera=args.camera,
+            camera_metadata=camera_metadata,
+        )
+        capture = CalibrationCapture(
+            writer,
+            min_sharpness=20.0,
+            max_joint_speed=0.02,
+            frame_cache=frame_cache,
+        )
+        state_sampler = HardwareStateSampler(
+            teleop.backend.robot,
+            teleop.backend.gripper,
+        )
+        state_sampler.start()
+
+        def handle_key(keycode: int) -> None:
+            if keycode in (83, 115):  # S / s
+                capture.request_save()
+
+        def handle_tick(state: dict[str, Any]) -> None:
+            del state
+            result = capture.consume_save_request(
+                state_sampler.snapshot()[0]
+            )
+            if result != "no save requested":
+                print(f"[Calibration] {result}")
+
+        run_started = True
+        teleop.run(
+            auxiliary_key_handler=handle_key,
+            auxiliary_tick_handler=handle_tick,
+        )
+    except Exception as exc:
+        status = 1
+        print(f"[Calibration] Capture failed: {exc}", file=sys.stderr)
+    finally:
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception as exc:
+                status = 1
+                print(f"[Calibration] Camera cleanup failed: {exc}",
+                      file=sys.stderr)
+        if state_sampler is not None:
+            try:
+                state_sampler.stop()
+            except Exception as exc:
+                status = 1
+                print(f"[Calibration] Sampler cleanup failed: {exc}",
+                      file=sys.stderr)
+        if writer is not None:
+            try:
+                finalize_session(writer)
+            except Exception as exc:
+                status = 1
+                print(f"[Calibration] Session finalization failed: {exc}",
+                      file=sys.stderr)
+        if teleop is not None and not run_started:
+            _close_before_run(teleop)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
