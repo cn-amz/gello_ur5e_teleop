@@ -62,4 +62,4 @@ python data_collection/convert_to_lerobot.py data/session_YYYYmmdd_HHMMSS \
   --repo-id local/gello_ur5e --root datasets/gello_ur5e --task "pick object"
 ```
 
-相机和机器人空间关系的标定不在每次采集前执行，按 [标定流程](../calibration/README.md) 在相机、夹具或安装位置变化后重新完成即可。更完整的安全规则与故障诊断见 [操作指南](OPERATION.md) 和 [真机交接](HANDOVER_REAL_HARDWARE.md)。
+相机和机器人空间关系的标定不在每次采集前执行；相机、夹具或安装位置变化后，按 [双相机标定命令和结果说明](../calibration/README.md) 重新完成即可。更完整的安全规则与故障诊断见 [操作指南](OPERATION.md) 和 [真机交接](HANDOVER_REAL_HARDWARE.md)。
