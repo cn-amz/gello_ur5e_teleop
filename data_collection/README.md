@@ -37,4 +37,18 @@ python data_collection/convert_to_lerobot.py data/session_YYYYmmdd_HHMMSS \
 
 输出特征固定为 `observation.state`（实测 UR5e 6 轴 + 夹爪）、`action`（6 轴目标 + 夹爪命令）、`observation.images.wrist_rgb`、`observation.images.wrist_depth` 与 `observation.images.external_rgb`。深度以毫米 `uint16` 写入 LeRobot depth video。
 
-依赖清单见 `requirements-hardware.txt`。当前 `lerobot==0.6.0` 原生写出 v3.0 数据，正是本项目采用的版本。仍需安装 PyAV（`av`，提供视频编解码链路）和 `imageio-ffmpeg`；D435i 还需要 `pyrealsense2`。完成安装后，先执行 `python -m teleop.real.check_hardware`，再运行 `calibration/charuco_stereo.py` 生成腕部到外置相机的外参。
+依赖清单见 `requirements-hardware.txt`。当前 `lerobot==0.6.0` 原生写出 v3.0 数据，正是本项目采用的版本。仍需安装 PyAV（`av`，提供视频编解码链路）和 `imageio-ffmpeg`；D435i 还需要 `pyrealsense2`。
+
+注意：LeRobot 会依赖无 GUI 的 `opencv-python-headless`，它适合训练服务器、但**不能打开预览或标定窗口**。在本机安装 LeRobot 后，务必执行下面这条命令，让带 Qt GUI 和 ArUco 模块的 OpenCV 最后覆盖 `cv2`：
+
+```bash
+python -m pip install --force-reinstall --no-deps opencv-contrib-python==4.13.0.92
+```
+
+可用以下命令确认结果中包含 `QT`、`GTK` 等 GUI 后端，而不是空字符串：
+
+```bash
+python -c "import cv2; print(cv2.__version__, cv2.currentUIFramework())"
+```
+
+完成安装后，先执行 `python -m teleop.real.check_hardware`，再按 `calibration/README.md` 的两阶段 hand-eye 流程生成腕部与外置相机的标定结果。
