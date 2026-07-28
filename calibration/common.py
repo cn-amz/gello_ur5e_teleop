@@ -24,6 +24,17 @@ def validate_mode_camera(mode: str, camera: str) -> None:
         raise ValueError(f"{mode} requires its compatible camera")
 
 
+def validate_checkerboard_metadata(metadata: Mapping[str, Any]) -> None:
+    """Ensure persisted sessions use this calibration board's fixed geometry."""
+    try:
+        corners = tuple(metadata["checkerboard_inner_corners"])
+        square_length = float(metadata["square_length_m"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("checkerboard metadata is missing or invalid") from exc
+    if corners != CHECKERBOARD_INNER_CORNERS or square_length != SQUARE_LENGTH_M:
+        raise ValueError("checkerboard metadata does not match the required board")
+
+
 def object_points() -> np.ndarray:
     """Return checkerboard corner coordinates in board metres."""
     columns, rows = CHECKERBOARD_INNER_CORNERS
