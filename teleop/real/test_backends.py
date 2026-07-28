@@ -1,0 +1,199 @@
+"""RealBackend integration tests — no hardware, no MuJoCo required.
+
+Exercises the full step() path with a fake robot standing in for RTDE, so
+every safety property is checked against the code the real session runs
+rather than against SafetyFilter in isolation.
+
+    python teleop/real/test_backends.py
+
+Each group asserts a property that matters on hardware:
+
+    [1]  engaging misaligned refuses rather than lurching
+    [2]  a corrupt packet holds the pose, keeps the stream alive
+    [3]  feasible motion is tracked within the velocity/accel caps
+    [4]  outpacing the caps disengages without ever taking a large step
+    [5]  a floor veto holds position while keeping servoJ streaming
+    [6]  a floor veto that engages mid-motion stops the descent
+    [7]  a protective stop ends the command stream
+    [8]  hold() sends no motion, but does keep the watchdog alive
+    [8b] every engaged frame leaves some RTDE input for the watchdog
+    [9]  a sustained GELLO dropout requests disengage
+    [10] disengage() stops the robot
+"""
+
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
+
+import numpy as np
+
+from teleop.real.backends import RealBackend
+from teleop.real import config as rc
+
+START = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
+
+class FakeRobot:
+    def __init__(self):
+        self.sent = []; self.stops = 0; self.healthy = True
+        self.kicks = 0; self.armed = False
+    def get_joint_positions(self): return START.copy()
+    def servo_joints(self, q): self.sent.append(np.asarray(q).copy())
+    def keep_alive(self):
+        # Kicks before arming are silently dropped by the real driver, and a
+        # fake that counted them would hide the ordering bug this models.
+        if self.armed: self.kicks += 1
+        return True
+    def arm_watchdog(self): self.armed = True; return True
+    def servo_stop(self): self.stops += 1
+    def is_healthy(self): return (self.healthy, "ok" if self.healthy else "protective stop")
+    def disconnect(self): pass
+
+fails = 0
+def check(label, cond, detail=""):
+    global fails
+    print(("  [ok]   " if cond else "  [FAIL] ") + label + (f" — {detail}" if detail else ""))
+    if not cond: fails += 1
+
+def new(fk=lambda q: 0.35):
+    b = RealBackend(dry_run=True, use_gripper=False, fk_check=fk)
+    b.robot = FakeRobot(); b.start_loop(); b.engage(START)
+    return b
+
+print("[1] engaging with a large mismatch refuses to move the arm")
+b = new()
+ok, msg = b.step(START + 1.0, 0.0)     # 57.3 deg off
+check("step reported not-ok", ok is False, msg)
+check("nothing sent to the robot", len(b.robot.sent) == 0)
+
+print("[2] a corrupt packet mid-session is rejected, the arm holds")
+b = new()
+for _ in range(10): b.step(START, 0.0)
+held = b.robot.sent[-1].copy()
+ok, msg = b.step(START + np.radians([20,0,0,0,0,0]), 0.0)   # >15 deg spike
+check("still ok (hold, not disengage)", ok is True, msg)
+check("re-sent the held pose", np.allclose(b.robot.sent[-1], held, atol=1e-12))
+check("counted as a jump rejection", b.filter.stats["jump_rejected"] == 1)
+
+print("[3] motion inside the cap is tracked and rate-limited")
+b = new()
+cmd = START.copy(); prev = None; prev_v = None
+worst_v = worst_a = 0.0
+disengaged = False
+for _ in range(400):
+    cmd = cmd + np.radians([25.0,0,0,0,0,0]) * rc.CONTROL_DT
+    ok, msg = b.step(cmd, 0.0)
+    if not ok: disengaged = True; break
+    cur = b.robot.sent[-1]
+    if prev is not None:
+        v = (cur - prev) / rc.CONTROL_DT
+        worst_v = max(worst_v, float(np.max(np.abs(v))))
+        if prev_v is not None:
+            worst_a = max(worst_a, float(np.max(np.abs(v - prev_v))) / rc.CONTROL_DT)
+        prev_v = v
+    prev = cur
+check("never disengaged", not disengaged)
+check(f"peak velocity {np.degrees(worst_v):.2f} <= cap {np.degrees(rc.MAX_JOINT_VELOCITY):.0f} deg/s",
+      worst_v <= rc.MAX_JOINT_VELOCITY * 1.05)
+check(f"peak acceleration {np.degrees(worst_a):.1f} <= cap {np.degrees(rc.MAX_JOINT_ACCELERATION):.0f} deg/s^2",
+      worst_a <= rc.MAX_JOINT_ACCELERATION * 1.05)
+check("the arm travelled", np.degrees(b.robot.sent[-1][0] - START[0]) > 90,
+      f"{np.degrees(b.robot.sent[-1][0]-START[0]):.1f} deg")
+
+print("[4] outpacing the cap eventually disengages, never lurches")
+b = new()
+cmd = START.copy(); msg = None
+for _ in range(2000):
+    cmd = cmd + np.radians([60.0,0,0,0,0,0]) * rc.CONTROL_DT
+    ok, msg = b.step(cmd, 0.0)
+    if not ok: break
+check("disengaged", ok is False, msg)
+steps = np.abs(np.diff(np.array(b.robot.sent)[:,0]))
+check(f"largest single step {np.degrees(steps.max()):.4f} deg stayed within the cap",
+      steps.max() <= rc.MAX_JOINT_VELOCITY * rc.CONTROL_DT * 1.05)
+
+print("[5] TCP floor veto: the stream continues but the pose never advances")
+b = new(fk=lambda q: 0.01)
+for _ in range(30): b.step(START + np.radians([2,0,0,0,0,0]), 0.0)
+check("servoJ stream kept alive", len(b.robot.sent) == 30)
+moved = max(float(np.max(np.abs(s - START))) for s in b.robot.sent)
+check("every sent target equals the held pose", moved < 1e-12,
+      f"max deviation {np.degrees(moved):.9f} deg")
+check("counted as floor vetoes", b.filter.stats["floor_vetoed"] == 30)
+
+print("[6] a floor veto engaged mid-motion stops descent")
+heights = {"z": 0.35}
+b = new(fk=lambda q: heights["z"])
+for _ in range(50): b.step(START + np.radians([5,0,0,0,0,0]), 0.0)
+mid = b.robot.sent[-1].copy()
+heights["z"] = 0.01
+for _ in range(50): b.step(START + np.radians([5,0,0,0,0,0]), 0.0)
+check("no further motion once vetoed",
+      np.allclose(b.robot.sent[-1], mid, atol=1e-12),
+      f"{np.degrees(np.max(np.abs(b.robot.sent[-1]-mid))):.9f} deg")
+
+print("[7] unhealthy robot ends the stream")
+b = new(); b.robot.healthy = False; b._last_health_check = time.time() - 2.0
+ok, msg = b.step(START + 0.01, 0.0)
+check("step returned not-ok", ok is False, msg)
+
+print("[7b] the watchdog is armed by start_loop(), not by connect()")
+# Measured 2026-07-27: arming in connect() left ~387ms of GELLO setup
+# (scan_bus 282ms + torque_disable 101ms) before the first kick, four times
+# the 100ms tolerance. The script was already dead when the operator engaged,
+# so kicks counted up (1477) while isProgramRunning stayed False.
+b = RealBackend(dry_run=True, use_gripper=False, fk_check=lambda q: 0.35)
+b.robot = FakeRobot()
+check("not armed straight after connect", b.robot.armed is False)
+b.hold(START, 0.0)
+check("a pre-loop hold kicks nothing", b.robot.kicks == 0)
+b.start_loop()
+check("armed by start_loop", b.robot.armed is True)
+b.hold(START, 0.0)
+check("kicks once armed", b.robot.kicks == 1)
+
+print("[8] hold() sends no motion, but keeps the watchdog alive")
+b = new()
+for _ in range(50): b.hold(START + 1.0, 0.0)
+check("no servoJ during hold", len(b.robot.sent) == 0)
+# Measured 2026-07-27: hold() sending literally nothing starved the RTDE
+# watchdog, the control script shut down, and all 1187 subsequent servoJ
+# commands were refused. The kick carries no target, so it cannot move the
+# arm — both halves of this property have to hold at once.
+check("watchdog kicked every hold frame", b.robot.kicks == 50,
+      f"{b.robot.kicks} kicks in 50 frames")
+
+print("[8b] every engaged frame feeds the watchdog somehow")
+# The watchdog does not care whether the input is a servoJ or a kick, only
+# that one arrives. So the invariant is per-frame coverage: no engaged frame
+# may leave the controller with no RTDE input at all. A floor veto satisfies
+# it by re-sending the held target (see [5]); a hold satisfies it by kicking.
+for label, fk in (("normal", lambda q: 0.35), ("floor-vetoed", lambda q: 0.02)):
+    b = new(fk=fk)
+    frames = 20
+    for _ in range(frames): b.step(START, 0.0)
+    covered = len(b.robot.sent) + b.robot.kicks
+    check(f"{label}: every frame produced RTDE input", covered >= frames,
+          f"{len(b.robot.sent)} servoJ + {b.robot.kicks} kicks over {frames} frames")
+
+print("[9] a sustained GELLO dropout requests disengage")
+b = new()
+b.step(START, 0.0)
+t0 = time.time(); res = None
+for _ in range(60):
+    ok, msg = b.step(None, 0.0)
+    if not ok: res = msg; break
+    time.sleep(0.01)
+check("disengage requested", res is not None, res or "never")
+check("within the staleness window",
+      time.time() - t0 < rc.STALE_INPUT_TIMEOUT + 0.15,
+      f"{time.time()-t0:.2f}s (timeout {rc.STALE_INPUT_TIMEOUT}s)")
+
+print("[10] disengage stops the robot")
+b = new(); b.disengage()
+check("servo_stop called", b.robot.stops == 1)
+
+print(f"\n{fails} failures")
+sys.exit(1 if fails else 0)

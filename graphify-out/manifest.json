@@ -1,0 +1,77 @@
+{
+  "gamepad_teleop.py": {
+    "mtime": 1784857931.2396204,
+    "ast_hash": "fd2e845b4197ef4df647d735b9267cac",
+    "semantic_hash": "fd2e845b4197ef4df647d735b9267cac"
+  },
+  "gello_driver.py": {
+    "mtime": 1783833586.821876,
+    "ast_hash": "e481797aa99f1293682651d1d32f28ea",
+    "semantic_hash": "e481797aa99f1293682651d1d32f28ea"
+  },
+  "gello_teleop.py": {
+    "mtime": 1784819573.8487213,
+    "ast_hash": "771c4120c640b8cd1f29bbaf9879e0c2",
+    "semantic_hash": "771c4120c640b8cd1f29bbaf9879e0c2"
+  },
+  "pick_place_controller.py": {
+    "mtime": 1784956871.5343003,
+    "ast_hash": "976c6b540454c715281e44c054319e73",
+    "semantic_hash": "976c6b540454c715281e44c054319e73"
+  },
+  "pick_place_env.py": {
+    "mtime": 1784904820.2251256,
+    "ast_hash": "70615a0dba2b77b91987e30a439ecc20",
+    "semantic_hash": "70615a0dba2b77b91987e30a439ecc20"
+  },
+  "pick_place_teleop.py": {
+    "mtime": 1784904821.6755364,
+    "ast_hash": "fa1caf29827c6f06a5835ec362ff9499",
+    "semantic_hash": "fa1caf29827c6f06a5835ec362ff9499"
+  },
+  ".agents/gello-teleop.md": {
+    "mtime": 1783828094.4803627,
+    "ast_hash": "12067f462a172e93915c6bd737c7a6ad",
+    "semantic_hash": "12067f462a172e93915c6bd737c7a6ad"
+  },
+  "CLAUDE.md": {
+    "mtime": 1784819691.0799246,
+    "ast_hash": "76d93ecf33718bc9e0bf9efcbd38e4d0",
+    "semantic_hash": "76d93ecf33718bc9e0bf9efcbd38e4d0"
+  },
+  "HANDOVER.md": {
+    "mtime": 1785074327.6264663,
+    "ast_hash": "70190d00de0af68aa1aa6c8817c97023",
+    "semantic_hash": "70190d00de0af68aa1aa6c8817c97023"
+  },
+  "MJDATA.TXT": {
+    "mtime": 1784626007.0536249,
+    "ast_hash": "9b20a03c21f9e0523c4904e7bb4b3846",
+    "semantic_hash": "9b20a03c21f9e0523c4904e7bb4b3846"
+  },
+  "MUJOCO_LOG.TXT": {
+    "mtime": 1784857751.7588189,
+    "ast_hash": "6d831faf700401f6b1a2511da63094b0",
+    "semantic_hash": "6d831faf700401f6b1a2511da63094b0"
+  },
+  "OPERATION.md": {
+    "mtime": 1784633498.702408,
+    "ast_hash": "017d274fd293e1cf89fbf434fb93f6c9",
+    "semantic_hash": "017d274fd293e1cf89fbf434fb93f6c9"
+  },
+  "README.md": {
+    "mtime": 1783775185.5146542,
+    "ast_hash": "cc6d2c895e1b010fd236192e37fb20a3",
+    "semantic_hash": "cc6d2c895e1b010fd236192e37fb20a3"
+  },
+  "TROUBLESHOOTING.md": {
+    "mtime": 1783827318.681559,
+    "ast_hash": "c07cf9d5fa6e0955780ddbc3e3c997d4",
+    "semantic_hash": "c07cf9d5fa6e0955780ddbc3e3c997d4"
+  },
+  "screenshot.png": {
+    "mtime": 1784626005.7999823,
+    "ast_hash": "10758257f623fcf4696fc723ba2144ce",
+    "semantic_hash": "10758257f623fcf4696fc723ba2144ce"
+  }
+}

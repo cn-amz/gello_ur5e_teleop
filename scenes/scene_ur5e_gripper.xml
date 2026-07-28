@@ -1,12 +1,15 @@
 <mujoco model="ur5e_2f85_scene">
   <compiler angle="radian" autolimits="true"
-            meshdir="assets;../code/mujoco_menagerie/robotiq_2f85/assets"/>
+            meshdir="../assets;../../code/mujoco_menagerie/robotiq_2f85/assets"/>
 
   <!-- UR5e robot -->
-  <include file="../code/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"/>
+  <include file="../../code/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"/>
 
   <!-- Robotiq 2F-85 gripper (all names prefixed with gripper_) -->
-  <include file="gripper_2f85.xml"/>
+  <include file="../models/gripper_2f85.xml"/>
+
+  <!-- Intel RealSense D435i wrist camera -->
+  <include file="../models/realsense_d435i.xml"/>
 
   <!-- Environment -->
   <asset>
@@ -23,6 +26,17 @@
     <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
     <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
   </worldbody>
+
+  <!-- Disable collisions between gripper base / camera and UR5e wrist
+       (both mount at wrist_3_link attachment_site, overlapping collision geoms) -->
+  <contact>
+    <exclude body1="wrist_2_link" body2="gripper_base_mount"/>
+    <exclude body1="wrist_2_link" body2="gripper_base"/>
+    <exclude body1="wrist_3_link" body2="gripper_base_mount"/>
+    <exclude body1="wrist_3_link" body2="gripper_base"/>
+    <exclude body1="wrist_2_link" body2="d435i"/>
+    <exclude body1="wrist_3_link" body2="d435i"/>
+  </contact>
 
   <!-- View settings -->
   <statistic center="0.3 0 0.4" extent="1.0"/>

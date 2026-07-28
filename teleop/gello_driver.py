@@ -2,8 +2,10 @@
 GELLO arm driver using Dynamixel SDK.
 
 Reads joint positions from backdriven Dynamixel motors over U2D2/USB.
-Configure for your specific GELLO arm below.
+Motor IDs 1-6 = UR5e joints, ID 7 = gripper signal.
 """
+
+import os
 
 from dynamixel_sdk import (
     PortHandler, PacketHandler, GroupSyncRead, GroupSyncWrite,
@@ -11,14 +13,34 @@ from dynamixel_sdk import (
 )
 import numpy as np
 
+
+def _resolve_device_port():
+    """Prefer the stable udev alias; fall back to the raw ttyUSB node.
+
+    Both the GELLO adapter and the DH gripper are FTDI FT232R, so ttyUSB
+    numbering swaps depending on plug order. /dev/gello is pinned to the
+    GELLO adapter's serial number in
+    /etc/udev/rules.d/99-robot-serial.rules — with two FTDI devices on the
+    bus, the alias is the only safe way to address it.
+    """
+    override = os.environ.get("GELLO_PORT")
+    if override:
+        return override
+    for candidate in ("/dev/gello", "/dev/ttyUSB0"):
+        if os.path.exists(candidate):
+            return candidate
+    return "/dev/gello"
+
+
 # ── Configuration ──────────────────────────────────────────────────
 # Update these to match your GELLO setup (check Dynamixel Wizard)
-DEVICE_PORT = "/dev/ttyUSB0"    # USB serial port
-BAUDRATE    = 57600             # Matches what you found in Wizard
+DEVICE_PORT = _resolve_device_port()   # udev alias, or GELLO_PORT env override
+BAUDRATE    = 1000000            # 1 Mbps (需先在 Dynamixel Wizard 中修改电机波特率)
 PROTOCOL    = 2.0               # Dynamixel Protocol 2.0
 
 # Motor IDs (1-indexed, set each motor via Wizard if needed)
-MOTOR_IDS   = [1, 2, 3, 4, 5, 6]
+# IDs 1-6: UR5e joint motors  |  ID 7: Gripper signal motor
+MOTOR_IDS   = [1, 2, 3, 4, 5, 6, 7]
 
 # Motor model / resolution
 # XL330 / XC330: 4096 steps per revolution (360°)
@@ -34,8 +56,8 @@ OPERATING_MODE = 4  # Extended position (multi-turn, 0-360°)
 
 # Joint direction and offset calibration
 # After connecting, move GELLO to zero pose and adjust these
-JOINT_DIRECTIONS = [1, 1, -1, 1, -1, 1]      # 1 or -1
-JOINT_OFFSETS = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  # radians
+JOINT_DIRECTIONS = [1, 1, -1, 1, 1, 1, 1]      # 1 or -1; motor 7 = gripper; J4 已修正方向
+JOINT_OFFSETS = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  # radians; offsets in teleop
 
 # ── Control Table Addresses (Protocol 2.0) ─────────────────────────
 # These are standard for most Dynamixel X-series motors

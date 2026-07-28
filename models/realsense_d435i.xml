@@ -1,0 +1,67 @@
+<mujoco model="realsense_d435i">
+
+  <!-- Intel RealSense D435i — wrist-mounted RGB-D camera
+       Mesh geometry from mujoco_menagerie (9-piece OBJ)
+       RGB FOV: 69°×42° (87° diag), Depth FOV: 87°×58°
+       Body +X = camera forward (lens direction)
+       Mesh files resolved via parent scene's meshdir. -->
+
+  <default>
+    <default class="d435i_visual">
+      <mesh scale="0.001 0.001 0.001"/>
+      <geom group="2" type="mesh" contype="0" conaffinity="0" mass="0"/>
+    </default>
+  </default>
+
+  <asset>
+    <!-- Prefixed material names to avoid conflicts -->
+    <material name="d435i_Black_Acrylic"   rgba="0.070 0.070 0.070 1"/>
+    <material name="d435i_Cameras_Gray"    rgba="0.296 0.296 0.296 1"/>
+    <material name="d435i_IR_Emitter_Lens" rgba="0.287 0.665 0.328 1"/>
+    <material name="d435i_IR_Lens"         rgba="0.036 0.036 0.036 1"/>
+    <material name="d435i_IR_Rim"          rgba="0.799 0.807 0.799 1"/>
+    <material name="d435i_Metal_Casing"    rgba="0.850 0.850 0.850 1"/>
+    <material name="d435i_RGB_Pupil"       rgba="0.087 0.003 0.009 1"/>
+
+    <mesh file="d435i_0.obj"/>
+    <mesh file="d435i_1.obj"/>
+    <mesh file="d435i_2.obj"/>
+    <mesh file="d435i_3.obj"/>
+    <mesh file="d435i_4.obj"/>
+    <mesh file="d435i_5.obj"/>
+    <mesh file="d435i_6.obj"/>
+    <mesh file="d435i_7.obj"/>
+    <mesh file="d435i_8.obj"/>
+  </asset>
+
+  <worldbody>
+    <!-- Re-parented to wrist_3_link in Python code -->
+    <body name="d435i" pos="0 0 0">
+      <!-- Visual mesh parts -->
+      <geom class="d435i_visual" mesh="d435i_0" material="d435i_IR_Lens"/>
+      <geom class="d435i_visual" mesh="d435i_1" material="d435i_IR_Emitter_Lens"/>
+      <geom class="d435i_visual" mesh="d435i_2" material="d435i_IR_Rim"/>
+      <geom class="d435i_visual" mesh="d435i_3" material="d435i_IR_Lens"/>
+      <geom class="d435i_visual" mesh="d435i_4" material="d435i_Cameras_Gray"/>
+      <geom class="d435i_visual" mesh="d435i_5" material="d435i_Black_Acrylic"/>
+      <geom class="d435i_visual" mesh="d435i_6" material="d435i_Black_Acrylic"/>
+      <geom class="d435i_visual" mesh="d435i_7" material="d435i_RGB_Pupil"/>
+      <geom class="d435i_visual" mesh="d435i_8" material="d435i_Metal_Casing"/>
+
+      <!-- Collision: box approximating camera body (90×25×25 mm) -->
+      <geom group="3" type="box" size="0.045 0.0125 0.0125" pos="0.02 0 0"
+            mass="0.072"/>
+
+      <!-- RGB-D camera sensor
+           Camera looks along -Z in local frame.
+           Body +Z → wrist +Y (tool direction = down).
+           Rotate camera -Z → body +Z: 180° around X. -->
+      <camera name="d435i_rgb_camera"
+              pos="0.04 0 0"
+              quat="0.0 1.0 0.0 0.0"
+              mode="fixed"
+              fovy="42"
+              resolution="640 480"/>
+    </body>
+  </worldbody>
+</mujoco>

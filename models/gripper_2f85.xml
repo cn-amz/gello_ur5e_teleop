@@ -185,7 +185,7 @@
     hence scale = 0.8 * 100 / 255
   -->
   <actuator>
-    <general class="gripper_2f85" name="gripper_fingers" tendon="gripper_split" forcerange="-5 5" ctrlrange="0 255"
-      gainprm="0.3137255 0 0" biasprm="0 -100 -10"/>
+    <general class="gripper_2f85" name="gripper_fingers" tendon="gripper_split" forcerange="-15 15" ctrlrange="0 255"
+      gainprm="0.627451 0 0" biasprm="0 -100 -10"/>
   </actuator>
 </mujoco>

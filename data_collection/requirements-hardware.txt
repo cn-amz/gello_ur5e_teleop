@@ -1,0 +1,7 @@
+# Hardware capture / LeRobot v3 conversion dependencies for smolvla_ur5e.
+# OpenCV 4.13.0 with ArUco is already installed in the current environment.
+pyrealsense2==2.58.3.10794
+av
+imageio-ffmpeg
+# Current environment: lerobot==0.6.0, whose dataset codebase is v3.0.
+lerobot==0.6.0

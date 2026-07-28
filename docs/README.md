@@ -1,0 +1,54 @@
+# GELLO → UR5e MuJoCo Teleoperation + Pick-and-Place
+
+使用 GELLO 物理臂遥操 MuJoCo 仿真中的 UR5e 机械臂，以及传统规控 Pick-and-Place 控制器。
+
+## 快速开始
+
+### 传统规控（无需硬件）
+
+```bash
+cd /home/kaly-guo/CodeSpcae/gello_teleop
+conda activate mujoco_ur5_py312
+
+# 交互模式 — 按 R 启动一个 pick-and-place 周期
+python planning/pick_place_controller.py
+
+# 自动循环 + 录制示教数据
+python planning/pick_place_controller.py --auto --record
+```
+
+### GELLO 遥操（需要硬件）
+
+```bash
+conda activate smolvla_ur5e           # 安装 dynamixel_sdk 的环境
+python teleop/gello_teleop.py
+```
+
+### 手柄遥操
+
+```bash
+conda activate mujoco_ur5_py312
+python teleop/gamepad_teleop.py
+```
+
+## 文档结构
+
+| 文档 | 内容 |
+|------|------|
+| `CLAUDE.md` | 项目地图与架构 |
+| `TECHNICAL_REFERENCE.md` | 所有技术参数的单点真相源 |
+| `OPERATION.md` | 操作指南 |
+| `TROUBLESHOOTING.md` | 问题与解决记录 |
+| `HANDOVER.md` | 交接文档与 BC→PPO 路线图（仿真 pick-and-place） |
+| `HANDOVER_REAL_HARDWARE.md` | 交接文档：真机迁移（sim/real/mirror、硬件基线、故障指纹） |
+
+## 故障排查
+
+| 问题 | 解决 |
+|------|------|
+| `Failed to open port` | `sudo usermod -aG dialout $USER && newgrp dialout` |
+| 电机不响应 | 检查外部电源、波特率、电机 ID |
+| 关节方向反了 | `TECHNICAL_REFERENCE.md §2` + `teleop/gello_driver.py` |
+| MuJoCo 窗口不显示 | 确认 `DISPLAY` 变量已设置 |
+
+详细问题记录见 `TROUBLESHOOTING.md`。
