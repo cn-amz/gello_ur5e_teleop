@@ -1,11 +1,8 @@
 # Hardware capture / LeRobot v3 conversion dependencies for smolvla_ur5e.
-# OpenCV 4.13.0 with ArUco is already installed in the current environment.
+# Required by local preview, Charuco calibration, and offline checkerboard fitting.
+opencv-contrib-python==4.13.0.92
 pyrealsense2==2.58.3.10794
 av
 imageio-ffmpeg
 # Current environment: lerobot==0.6.0, whose dataset codebase is v3.0.
 lerobot==0.6.0
-
-# Do not add opencv-python-headless here: LeRobot installs it for non-GUI
-# servers.  For local camera preview and Charuco calibration, run the
-# GUI-OpenCV command documented in README.md *after* installing this file.

@@ -89,7 +89,11 @@ def load_completed_session(path: str | Path) -> tuple[dict[str, Any], list[dict[
             raise ValueError("sample completion JSON is missing its image") from exc
         if not isinstance(relative_image, str) or not relative_image:
             raise ValueError("sample image path is invalid")
-        image_path = root / relative_image
+        relative_path = Path(relative_image)
+        root_path = root.resolve()
+        image_path = (root_path / relative_path).resolve()
+        if relative_path.is_absolute() or not image_path.is_relative_to(root_path):
+            raise ValueError("sample image path must be a relative path inside the session")
         try:
             with Image.open(image_path) as image:
                 image.load()

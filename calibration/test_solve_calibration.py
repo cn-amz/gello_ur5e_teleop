@@ -122,6 +122,24 @@ def test_load_completed_session_rejects_incomplete_or_invalid_sessions():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory) / "session"
         completed_session(root)
+        sample_path = root / "samples/000000.json"
+        sample = json.loads(sample_path.read_text(encoding="utf-8"))
+        sample["image"] = "/tmp/outside-session.png"
+        sample_path.write_text(json.dumps(sample), encoding="utf-8")
+        raises_value_error(lambda: load_completed_session(root), "relative path")
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "session"
+        completed_session(root)
+        sample_path = root / "samples/000000.json"
+        sample = json.loads(sample_path.read_text(encoding="utf-8"))
+        sample["image"] = "../outside-session.png"
+        sample_path.write_text(json.dumps(sample), encoding="utf-8")
+        raises_value_error(lambda: load_completed_session(root), "relative path")
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "session"
+        completed_session(root)
         manifest_path = root / "session.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["checkerboard_inner_corners"] = [11, 9]
