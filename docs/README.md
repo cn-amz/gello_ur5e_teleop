@@ -38,6 +38,7 @@ python teleop/gamepad_teleop.py
 | `CLAUDE.md` | 项目地图与架构 |
 | `TECHNICAL_REFERENCE.md` | 所有技术参数的单点真相源 |
 | `OPERATION.md` | 操作指南 |
+| `QUICKSTART_REAL_DATA_COLLECTION.md` | 真机双相机采集的最短安全启动流程 |
 | `TROUBLESHOOTING.md` | 问题与解决记录 |
 | `HANDOVER.md` | 交接文档与 BC→PPO 路线图（仿真 pick-and-place） |
 | `HANDOVER_REAL_HARDWARE.md` | 交接文档：真机迁移（sim/real/mirror、硬件基线、故障指纹） |

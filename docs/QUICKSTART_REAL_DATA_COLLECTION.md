@@ -1,0 +1,65 @@
+# 真机双相机采集：快速启动
+
+适用范围：GELLO → UR5e 遥操作，采集腕部 D435i RGB-D、外置 RGB、UR5e / GELLO / DH AG-100 状态；最终可转换为 LeRobot v3.0。
+
+## 1. 每次开机前
+
+1. 示教器处于 **Normal**，机器人松刹车，并切换到 **Remote Control**。
+2. 确认急停可随手触及，UR5e、GELLO、夹爪和两台相机均已接通。
+3. 在终端执行：
+
+```bash
+conda activate smolvla_ur5e
+cd ~/CodeSpcae/gello_teleop
+python -m teleop.real.check_hardware
+```
+
+该检查是只读的；任何关键项失败都不要启动真机遥操。
+
+首次安装或重新安装 `lerobot` 后，先恢复带窗口的 OpenCV（否则 `--camera-preview` 无法显示）：
+
+```bash
+python -m pip install --force-reinstall --no-deps opencv-contrib-python==4.13.0.92
+python -c "import cv2; print(cv2.__version__, cv2.currentUIFramework())"
+```
+
+第二条命令应显示 `QT`、`GTK` 等 GUI 后端，而不是空字符串。
+
+## 2. 推荐启动顺序
+
+```bash
+# L0：软件测试，无硬件运动
+python teleop/real/run_tests.py
+
+# L1：真实硬件只读检查
+python -m teleop.real.check_hardware
+
+# L2：完整连接和滤波，但绝不向机械臂发运动指令
+python teleop/gello_teleop.py --target mirror --dry-run --camera-preview
+
+# L3：真机遥操、双相机预览并录制
+python teleop/gello_teleop.py --target mirror --record-dir data --camera-preview
+```
+
+双相机预览在独立 OpenCV 窗口运行，不会阻塞 50 Hz 控制环。腕部 D435i 在左，外置相机在右；若外置相机路径发生变化，用 `--external-camera /dev/v4l/by-id/...` 显式指定。
+
+## 3. 接入、操作与退出
+
+程序启动后处于 `WAITING`，此时机械臂不会跟随 GELLO：先把 GELLO 六轴摆到与 UR5e 当前关节角相差 **10°以内**，点击 MuJoCo 窗口，然后按 **Space** 接入。接入后约 2 秒平滑过渡到跟随。
+
+- `G`：切换夹爪开/关。
+- `Esc`：立即脱离遥操；`Q` / `Esc` 可关闭相机预览。
+- `Ctrl+C`：正常退出；程序会停止 servo 与控制脚本。
+
+第一次使用或现场异常时，立即使用急停；不要为了“测试”绕过软件安全限幅。
+
+## 4. 录制后检查与转换
+
+退出后，最新会话位于 `data/session_*/`。先检查 `summary.json` 内的 dropped 计数；确认可接受后转换：
+
+```bash
+python data_collection/convert_to_lerobot.py data/session_YYYYmmdd_HHMMSS \
+  --repo-id local/gello_ur5e --root datasets/gello_ur5e --task "pick object"
+```
+
+相机和机器人空间关系的标定不在每次采集前执行，按 [标定流程](../calibration/README.md) 在相机、夹具或安装位置变化后重新完成即可。更完整的安全规则与故障诊断见 [操作指南](OPERATION.md) 和 [真机交接](HANDOVER_REAL_HARDWARE.md)。
