@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import sys
 from typing import Any, Mapping, Sequence
 
 import cv2
@@ -16,7 +18,9 @@ from calibration.common import (
     invert_transform,
     object_points,
     rotation_span_deg,
+    rtde_pose_to_transform,
     transform_distance,
+    validate_mode_camera,
     validate_checkerboard_metadata,
 )
 
@@ -354,3 +358,82 @@ def write_result(
         json.dump(output, stream, indent=2)
         stream.write("\n")
     return output_path
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse the one finalized session directory and optional result path."""
+    parser = argparse.ArgumentParser(
+        description="Solve an offline checkerboard camera-calibration session",
+    )
+    parser.add_argument("session", type=Path, help="completed calibration session directory")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="result JSON path (defaults to SESSION/calibration_result.json)",
+    )
+    return parser.parse_args(argv)
+
+
+def _solve_session(session: Path, output: Path) -> tuple[Path, dict[str, Any]]:
+    """Fit one finalized session and write its complete result artifact."""
+    manifest, samples = load_completed_session(session)
+    try:
+        mode = manifest["mode"]
+        camera = manifest["camera"]
+    except KeyError as exc:
+        raise ValueError("completion JSON is missing mode or camera") from exc
+    validate_mode_camera(mode, camera)
+    base_T_tcp = [rtde_pose_to_transform(sample["tcp_pose"]) for sample in samples]
+    camera_matrix, distortion, rms, per_image_errors = fit_intrinsics(samples)
+    camera_T_board = estimate_board_poses(samples, camera_matrix, distortion)
+    if mode == "eye-in-hand":
+        extrinsics = solve_eye_in_hand(base_T_tcp, camera_T_board)
+        result_transform = "tcp_T_d435i"
+    else:
+        extrinsics = solve_eye_to_hand(base_T_tcp, camera_T_board)
+        result_transform = "base_T_external_camera"
+    written = write_result(
+        output,
+        camera_matrix=camera_matrix,
+        distortion=distortion,
+        image_size=manifest["image_size"],
+        rms_reprojection_error=rms,
+        per_image_reprojection_errors=per_image_errors,
+        extrinsics=extrinsics,
+        result_transform=result_transform,
+        base_T_tcp=base_T_tcp,
+        session_metadata=manifest,
+    )
+    return written, json.loads(written.read_text(encoding="utf-8"))
+
+
+def _print_summary(result: Mapping[str, Any], output: Path) -> None:
+    """Print the two named transforms and their physically meaningful difference."""
+    print(f"[Calibration] Wrote {output}")
+    for name in METHODS:
+        method = result["methods"][name]
+        print(f"[Calibration] {name} {method['transform']}:")
+        print(np.array2string(np.asarray(method["matrix"]), precision=8))
+    disagreement = result["method_disagreement"]
+    print(
+        "[Calibration] Park/Horaud disagreement: "
+        f"{1000.0 * disagreement['translation_m']:.3f} mm, "
+        f"{disagreement['rotation_deg']:.3f} deg"
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the offline solver, returning nonzero when its quality gates reject data."""
+    args = parse_args(argv)
+    output = args.output if args.output is not None else args.session / "calibration_result.json"
+    try:
+        written, result = _solve_session(args.session, output)
+    except (ValueError, OSError, json.JSONDecodeError, cv2.error) as exc:
+        print(f"[Calibration] Solve failed: {exc}", file=sys.stderr)
+        return 1
+    _print_summary(result, written)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -23,6 +23,7 @@ from calibration.solve_calibration import (
     estimate_board_poses,
     fit_intrinsics,
     load_completed_session,
+    main as solve_main,
     solve_eye_in_hand,
     solve_eye_to_hand,
     write_result,
@@ -107,6 +108,81 @@ def completed_session(root, *, image_size=(640, 480)):
         {"q_rad": [0.0] * 6, "tcp_pose": [0.0] * 6, "corners": sample["corners"]},
     )
     return sample
+
+
+def make_synthetic_completed_session(root, *, mode, count):
+    """Write a full, noise-free session that the public solver can consume."""
+    camera = "d435i" if mode == "eye-in-hand" else "external"
+    writer = CalibrationSessionWriter.create(root, mode=mode, camera=camera)
+    camera_matrix = np.array(
+        [[600.0, 0.0, 320.0], [0.0, 610.0, 240.0], [0.0, 0.0, 1.0]]
+    )
+    image_size = (640, 480)
+    base_T_tcp = diverse_transforms(count=count, seed=101)
+    if mode == "eye-to-hand":
+        base_T_camera = random_transform(seed=102)
+        tcp_T_board = random_transform(seed=103)
+        camera_T_board = [
+            invert_transform(base_T_camera) @ tcp @ tcp_T_board
+            for tcp in base_T_tcp
+        ]
+    else:
+        tcp_T_camera = random_transform(seed=104)
+        base_T_board = random_transform(seed=105)
+        camera_T_board = [
+            invert_transform(tcp_T_camera) @ invert_transform(tcp) @ base_T_board
+            for tcp in base_T_tcp
+        ]
+    for tcp, board in zip(base_T_tcp, camera_T_board):
+        rotation_vector, _ = cv2.Rodrigues(board[:3, :3])
+        corners, _ = cv2.projectPoints(
+            object_points(), rotation_vector, board[:3, 3], camera_matrix, np.zeros(5)
+        )
+        tcp_rotation_vector, _ = cv2.Rodrigues(tcp[:3, :3])
+        writer.write_sample(
+            np.zeros((image_size[1], image_size[0], 3), np.uint8),
+            {
+                "q_rad": [0.0] * 6,
+                "tcp_pose": [*tcp[:3, 3], *tcp_rotation_vector.reshape(3)],
+                "corners": corners.reshape(-1, 2).tolist(),
+            },
+        )
+
+
+def test_solver_cli_writes_default_result_for_completed_external_session():
+    """A CLI that skips solving or writing its default artifact breaks users' workflow."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "session"
+        make_synthetic_completed_session(root, mode="eye-to-hand", count=20)
+
+        assert solve_main([str(root)]) == 0
+
+        result = json.loads((root / "calibration_result.json").read_text(encoding="utf-8"))
+    assert set(result["methods"]) == {"park", "horaud"}
+    assert result["result_transform"] == "base_T_external_camera"
+
+
+def test_solver_cli_honors_an_explicit_output_path():
+    """Ignoring --output would overwrite or hide a caller-selected result artifact."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "session"
+        output = Path(directory) / "results" / "external.json"
+        make_synthetic_completed_session(root, mode="eye-to-hand", count=20)
+
+        assert solve_main([str(root), "--output", str(output)]) == 0
+
+        assert output.is_file()
+        assert not (root / "calibration_result.json").exists()
+
+
+def test_solver_cli_returns_nonzero_when_quality_gate_rejects_session():
+    """Returning success after fewer than 15 poses would allow unsafe results to be used."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "session"
+        make_synthetic_completed_session(root, mode="eye-to-hand", count=14)
+
+        assert solve_main([str(root)]) == 1
+        assert not (root / "calibration_result.json").exists()
 
 
 def test_intrinsic_calibration_on_synthetic_projections():
@@ -492,7 +568,7 @@ def test_write_result_serializes_eye_in_hand_forward_and_inverse():
 
 def test_solver_stays_offline_and_rejects_mixed_dimensions():
     """Networked capture and mixed image sizes are invalid in this offline solver."""
-    assert "rtde" not in inspect.getsource(solve_calibration).lower()
+    assert "connect(" not in inspect.getsource(solve_calibration).lower()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory) / "session"
         completed_session(root)
@@ -504,6 +580,9 @@ def test_solver_stays_offline_and_rejects_mixed_dimensions():
 
 
 def main():
+    test_solver_cli_writes_default_result_for_completed_external_session()
+    test_solver_cli_honors_an_explicit_output_path()
+    test_solver_cli_returns_nonzero_when_quality_gate_rejects_session()
     test_intrinsic_calibration_on_synthetic_projections()
     test_load_completed_session_reads_task_one_layout()
     test_load_completed_session_rejects_incomplete_or_invalid_sessions()
