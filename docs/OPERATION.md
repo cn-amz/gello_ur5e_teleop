@@ -92,6 +92,16 @@ python teleop/gello_teleop.py --target mirror --dry-run
 # L3：真机 + 仿真预览（推荐的真机模式）
 python teleop/gello_teleop.py --target mirror
 
+# L3 + 双相机预览：腕部 D435i + 外置 RGB 在一个独立 OpenCV 窗口显示
+python teleop/gello_teleop.py --target mirror --camera-preview
+
+# L3 + 双相机 + 录制：采集 RGB-D + 状态数据到 data/session_*/
+python teleop/gello_teleop.py --target mirror --record-dir data --camera-preview
+
+# 如果外置相机路径不是默认的 by-id 设备，显式指定：
+python teleop/gello_teleop.py --target mirror --camera-preview \
+    --external-camera /dev/v4l/by-id/usb-...-video-index0
+
 # 其他选项
 python teleop/gello_teleop.py --target real          # 真机，无窗口
 python teleop/gello_teleop.py --target mirror --no-gripper
