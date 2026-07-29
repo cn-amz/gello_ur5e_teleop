@@ -50,3 +50,9 @@ def test_default_mount_reports_pinch_relative_to_flange():
         data.site_xpos[pinch_id] - data.site_xpos[flange_id]
     )
     assert np.allclose(offset, [0.0, 0.0, 0.1841352038125])
+
+
+def test_operation_guide_documents_ag95_viewer():
+    guide = (PROJECT_ROOT / "docs" / "OPERATION.md").read_text(encoding="utf-8")
+    assert "python teleop/view_ag95_geometry.py" in guide
+    assert "单位变换" in guide

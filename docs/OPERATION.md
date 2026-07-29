@@ -18,9 +18,28 @@ python teleop/gamepad_teleop.py
 conda activate smolvla_ur5e
 python teleop/gello_teleop.py
 python teleop/pick_place_teleop.py
+
+# AG95 几何安装检查（纯 MuJoCo，不连接 GELLO、RTDE、相机或夹爪）
+python teleop/view_ag95_geometry.py
 ```
 
 > 无 GELLO 硬件时自动进入纯仿真模式，UR5e 锁定在 home 位。
+
+### AG95 几何安装检查
+
+`python teleop/view_ag95_geometry.py` 使用与 `gello_teleop.py` 相同的
+UR5e home 位，打开独立的 **UR5e + AG95 + D435i** MuJoCo 查看器。它不会发送
+任何真机指令；`attachment_site`（法兰参考）、左右指尖参考点和 `ag95_pinch`
+都会显示坐标轴。
+
+当前采用“几何默认安装”：`flange_T_ag95_base` 为**单位变换**，即 AG95 的
+`gripper_base_link` 与法兰参考坐标系重合。终端会输出
+`attachment_site_T_ag95_pinch` 与距离；当前 AG95 URDF 零关节张开姿态的几何值为
+约 **184.14 mm**。这不是示教器的 TCP 设置，也不会把该值写入示教器。
+
+等获得真实 AG95 支架的固定安装外参后，再修改
+`teleop/ag95_geometry.py` 的 `DEFAULT_FLANGE_T_AG95_BASE` 并重新运行本查看器
+复核；原有 2F-85 遥操场景与夹爪控制不受影响。
 
 ---
 
