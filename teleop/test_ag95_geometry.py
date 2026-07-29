@@ -58,18 +58,17 @@ def test_operation_guide_documents_ag95_viewer():
     assert "单位变换" in guide
 
 
-def test_calibrated_d435i_optical_site_matches_park_transform():
+def test_legacy_d435i_optical_site_restores_original_simulation_pose():
     import mujoco
     from teleop.sim_mounts import (
-        PARK_FLANGE_T_D435I_OPTICAL,
         mount_ag95_at_flange,
-        mount_calibrated_d435i,
+        mount_legacy_d435i,
     )
 
     model = mujoco.MjModel.from_xml_path(str(scene_path()))
     data = mujoco.MjData(model)
     mount_ag95_at_flange(model)
-    mount_calibrated_d435i(model)
+    mount_legacy_d435i(model)
     mujoco.mj_forward(model, data)
     flange_id = model.site("attachment_site").id
     optical_id = model.site("d435i_optical_center").id
@@ -80,7 +79,13 @@ def test_calibrated_d435i_optical_site_matches_park_transform():
     measured = np.eye(4)
     measured[:3, :3] = rotation
     measured[:3, 3] = translation
-    assert np.allclose(measured, PARK_FLANGE_T_D435I_OPTICAL, atol=1e-9)
+    expected = np.array([
+        [-1.0, 0.0, 0.0, -0.04],
+        [0.0, 1.0, 0.0, -0.10],
+        [0.0, 0.0, -1.0, 0.03],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    assert np.allclose(measured, expected, atol=2e-6)
 
 
 def test_ag95_exposes_existing_gripper_control_api():

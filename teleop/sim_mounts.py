@@ -13,15 +13,6 @@ PARK_FLANGE_T_D435I_OPTICAL = np.array([
     [0.0, 0.0, 0.0, 1.0],
 ])
 
-# Mesh body frame -> OpenCV RGB optical frame. The mesh origin sits 40 mm
-# behind the RGB optical center along its +X axis.
-D435I_BODY_T_OPTICAL = np.array([
-    [0.0, 0.0, 1.0, 0.04],
-    [-1.0, 0.0, 0.0, 0.0],
-    [0.0, -1.0, 0.0, 0.0],
-    [0.0, 0.0, 0.0, 1.0],
-])
-
 
 def _matrix_from_pos_quat(position: np.ndarray, quaternion: np.ndarray) -> np.ndarray:
     rotation_flat = np.empty(9)
@@ -56,9 +47,13 @@ def mount_ag95_at_flange(model: mujoco.MjModel) -> None:
                                  parent_T_flange @ DEFAULT_FLANGE_T_AG95_BASE)
 
 
-def mount_calibrated_d435i(model: mujoco.MjModel) -> None:
-    """Place D435i mesh so its OpenCV RGB optical site equals Park calibration."""
-    parent_id, parent_T_flange = _attachment_in_parent(model)
-    parent_T_body = (parent_T_flange @ PARK_FLANGE_T_D435I_OPTICAL
-                     @ np.linalg.inv(D435I_BODY_T_OPTICAL))
-    _set_body_relative_transform(model, "d435i", parent_id, parent_T_body)
+def mount_legacy_d435i(model: mujoco.MjModel) -> None:
+    """Restore the original verified MuJoCo D435i wrist pose.
+
+    PARK_FLANGE_T_D435I_OPTICAL remains a calibration reference only.  The
+    difference between it and d435i_optical_center is the sim-to-real gap.
+    """
+    body_id = model.body("d435i").id
+    model.body_parentid[body_id] = model.body("wrist_3_link").id
+    model.body_pos[body_id] = [0.0, 0.13, 0.10]
+    model.body_quat[body_id] = [0.0, 0.0, 0.707107, 0.707107]

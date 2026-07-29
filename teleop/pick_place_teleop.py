@@ -118,9 +118,9 @@ class PickPlaceTeleop:
             self.model.actuator(name).id for name in self.actuator_names
         ]
 
-        from teleop.sim_mounts import mount_ag95_at_flange, mount_calibrated_d435i
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_legacy_d435i
         mount_ag95_at_flange(self.model)
-        mount_calibrated_d435i(self.model)
+        mount_legacy_d435i(self.model)
 
         # Gripper actuator
         self.gripper_actuator_id = self.model.actuator("gripper_fingers").id

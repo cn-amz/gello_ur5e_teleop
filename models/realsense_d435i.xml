@@ -52,17 +52,15 @@
       <geom group="3" type="box" size="0.045 0.0125 0.0125" pos="0.02 0 0"
             mass="0.072"/>
 
-      <!-- RGB-D camera sensor
-           d435i body uses the physical mesh frame (+X from rear to lens).
-           d435i_optical_center uses OpenCV RGB optical axes:
-           +X right, +Y down, +Z forward. MuJoCo cameras instead use +Y up,
-           -Z forward, hence the fixed camera-axis conversion below. -->
+      <!-- Original verified simulation camera convention.  The site follows
+           the same local pose, so its flange-relative transform can be
+           compared directly with the separately stored Park calibration. -->
       <site name="d435i_optical_center" pos="0.04 0 0"
-            quat="-0.5 0.5 -0.5 0.5"
+            quat="0 1 0 0"
             type="sphere" size="0.004" rgba="0 0.8 1 1" group="5"/>
       <camera name="d435i_rgb_camera"
               pos="0.04 0 0"
-              quat="-0.5 -0.5 0.5 0.5"
+              quat="0 1 0 0"
               mode="fixed"
               fovy="42"
               resolution="640 480"/>
