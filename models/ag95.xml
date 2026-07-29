@@ -1,0 +1,59 @@
+<mujoco model="dh_robotics_ag95_geometry">
+  <!-- Visual meshes copied from dh_robotics_ag95_description.  This is a
+       geometry-inspection model: it deliberately has no actuator or collision
+       path, so it cannot alter the existing 2F-85 teleoperation behaviour. -->
+  <asset>
+    <material name="ag95_dark" rgba="0.19 0.21 0.24 1"/>
+    <material name="ag95_metal" rgba="0.58 0.61 0.64 1"/>
+    <mesh name="ag95_base" file="../models/ag95_assets/base_link.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_crank" file="../models/ag95_assets/crank_Link.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_rod" file="../models/ag95_assets/rod_Link.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_proximal" file="../models/ag95_assets/proximal_phalanx_Link.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_distal" file="../models/ag95_assets/distal_phalanx_Link.STL" scale="0.001 0.001 0.001"/>
+  </asset>
+
+  <worldbody>
+    <!-- Runtime code parents this body to wrist_3_link at the identity pose.
+         The two chains are the zero-angle (open) pose from the AG95 URDF. -->
+    <body name="ag95_base_link">
+      <geom type="mesh" mesh="ag95_base" material="ag95_dark" contype="0" conaffinity="0" group="2"/>
+
+      <!-- finger 2, AG95 URDF's +X side -->
+      <body name="ag95_right_crank" pos="0.016 0 0.10586">
+        <geom type="mesh" mesh="ag95_crank" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        <body name="ag95_right_rod" pos="0.0292080077784 0 -0.0227132622407">
+          <geom type="mesh" mesh="ag95_rod" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        </body>
+      </body>
+      <body name="ag95_right_proximal" pos="0.016 0 0.10586">
+        <geom type="mesh" mesh="ag95_proximal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        <body name="ag95_right_distal" pos="0.0394969463769 0 0.0382752038125">
+          <geom type="mesh" mesh="ag95_distal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        </body>
+      </body>
+
+      <!-- finger 1, AG95 URDF's -X side (rpy Z=3.14) -->
+      <body name="ag95_left_crank" pos="-0.016 0 0.10586" quat="0 0 0 1">
+        <geom type="mesh" mesh="ag95_crank" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        <body name="ag95_left_rod" pos="0.0292080077784 0 -0.0227132622407">
+          <geom type="mesh" mesh="ag95_rod" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        </body>
+      </body>
+      <body name="ag95_left_proximal" pos="-0.016 0 0.10586" quat="0 0 0 1">
+        <geom type="mesh" mesh="ag95_proximal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        <body name="ag95_left_distal" pos="0.0394969463769 0 0.0382752038125">
+          <geom type="mesh" mesh="ag95_distal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        </body>
+      </body>
+
+      <!-- Distal mesh +Z extremum is 40 mm in the source STL.  These are
+           visual tip reference points, and ag95_pinch is their geometric midpoint. -->
+      <site name="ag95_right_tip" pos="0.0554969463769 0 0.1841352038125"
+            type="sphere" size="0.005" rgba="1 0.8 0 1" group="5"/>
+      <site name="ag95_left_tip" pos="-0.0554969463769 0 0.1841352038125"
+            type="sphere" size="0.005" rgba="1 0.8 0 1" group="5"/>
+      <site name="ag95_pinch" pos="0 0 0.1841352038125"
+            type="sphere" size="0.007" rgba="1 0 1 1" group="5"/>
+    </body>
+  </worldbody>
+</mujoco>
