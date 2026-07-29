@@ -104,17 +104,9 @@ class PickPlaceEnv(gym.Env):
         base_id = self.model.body("base").id
         self.model.body_pos[base_id] = [0.0, 0.0, TABLE_Z]
 
-        # ── Re-parent gripper and D435i to wrist_3_link ───────
-        w3_id = self.model.body("wrist_3_link").id
-        gm_id = self.model.body("gripper_base_mount").id
-        self.model.body_parentid[gm_id] = w3_id
-        self.model.body_pos[gm_id] = [0.0, 0.1, 0.0]
-        self.model.body_quat[gm_id] = [-1.0, 1.0, 0.0, 0.0]
-
-        cam_id = self.model.body("d435i").id
-        self.model.body_parentid[cam_id] = w3_id
-        self.model.body_pos[cam_id] = [0.0, 0.13, 0.1]
-        self.model.body_quat[cam_id] = [0.0, 0.0, 0.707107, 0.707107]
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_calibrated_d435i
+        mount_ag95_at_flange(self.model)
+        mount_calibrated_d435i(self.model)
 
         # ── Index joints and actuators ─────────────────────────
         self.arm_joint_ids = []

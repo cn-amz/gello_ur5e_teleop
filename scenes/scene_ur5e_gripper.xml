@@ -5,8 +5,8 @@
   <!-- UR5e robot -->
   <include file="../../code/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"/>
 
-  <!-- Robotiq 2F-85 gripper (all names prefixed with gripper_) -->
-  <include file="../models/gripper_2f85.xml"/>
+  <!-- DH Robotics AG95; keeps gripper_fingers/gripper_pinch compatibility. -->
+  <include file="../models/ag95.xml"/>
 
   <!-- Intel RealSense D435i wrist camera -->
   <include file="../models/realsense_d435i.xml"/>
@@ -27,13 +27,8 @@
     <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
   </worldbody>
 
-  <!-- Disable collisions between gripper base / camera and UR5e wrist
-       (both mount at wrist_3_link attachment_site, overlapping collision geoms) -->
+  <!-- D435i is re-parented in Python; AG95 is visual-only in this scene. -->
   <contact>
-    <exclude body1="wrist_2_link" body2="gripper_base_mount"/>
-    <exclude body1="wrist_2_link" body2="gripper_base"/>
-    <exclude body1="wrist_3_link" body2="gripper_base_mount"/>
-    <exclude body1="wrist_3_link" body2="gripper_base"/>
     <exclude body1="wrist_2_link" body2="d435i"/>
     <exclude body1="wrist_3_link" body2="d435i"/>
   </contact>

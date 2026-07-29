@@ -15,10 +15,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from teleop.ag95_geometry import (
-    DEFAULT_FLANGE_T_AG95_BASE,
-    relative_translation,
-)
+from teleop.ag95_geometry import relative_translation
+from teleop.sim_mounts import mount_ag95_at_flange, mount_calibrated_d435i
 from teleop.gello_teleop import UR5E_HOME
 
 
@@ -26,35 +24,9 @@ SCENE_XML = PROJECT_ROOT / "scenes" / "scene_ur5e_ag95_d435i.xml"
 
 
 def configure_ag95_default_mount(model: mujoco.MjModel) -> None:
-    """Mount AG95 base at the flange reference with an identity transform."""
-    ag95_id = model.body("ag95_base_link").id
-    attachment_id = model.site("attachment_site").id
-    # attachment_site is the project flange reference and is not colocated
-    # with the wrist_3_link body origin.  Copying its local pose makes
-    # attachment_site_T_ag95_base exactly DEFAULT_FLANGE_T_AG95_BASE.
-    attachment_rotation_flat = np.empty(9)
-    mujoco.mju_quat2Mat(attachment_rotation_flat, model.site_quat[attachment_id])
-    attachment_rotation = attachment_rotation_flat.reshape(3, 3)
-    default_quaternion = np.empty(4)
-    mujoco.mju_mat2Quat(default_quaternion,
-                         DEFAULT_FLANGE_T_AG95_BASE[:3, :3].reshape(-1))
-    mounted_quaternion = np.empty(4)
-    mujoco.mju_mulQuat(mounted_quaternion, model.site_quat[attachment_id],
-                       default_quaternion)
-    model.body_parentid[ag95_id] = model.site_bodyid[attachment_id]
-    model.body_pos[ag95_id] = (
-        model.site_pos[attachment_id]
-        + attachment_rotation @ DEFAULT_FLANGE_T_AG95_BASE[:3, 3]
-    )
-    model.body_quat[ag95_id] = mounted_quaternion
-
-    # Keep the D435i in the same nominal wrist pose used by the existing
-    # 2F-85 teleop simulation.  It is visual context, not a calibration value.
-    camera_id = model.body("d435i").id
-    wrist_id = model.body("wrist_3_link").id
-    model.body_parentid[camera_id] = wrist_id
-    model.body_pos[camera_id] = [0.0, 0.13, 0.1]
-    model.body_quat[camera_id] = [0.0, 0.0, 0.707107, 0.707107]
+    """Apply the shared default AG95 and calibrated D435i wrist mounts."""
+    mount_ag95_at_flange(model)
+    mount_calibrated_d435i(model)
 
 
 def load_default_ag95_scene() -> tuple[mujoco.MjModel, mujoco.MjData]:

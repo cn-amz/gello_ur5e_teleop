@@ -89,3 +89,15 @@ def test_ag95_exposes_existing_gripper_control_api():
     model = mujoco.MjModel.from_xml_path(str(scene_path()))
     assert model.actuator("gripper_fingers").id >= 0
     assert model.site("gripper_pinch").id >= 0
+
+
+def test_default_scenes_use_ag95_and_legacy_scenes_keep_2f85():
+    import mujoco
+
+    for name in ("scene_ur5e_gripper.xml", "scene_desktop_pick_place.xml"):
+        model = mujoco.MjModel.from_xml_path(str(PROJECT_ROOT / "scenes" / name))
+        assert model.body("ag95_base_link").id >= 0
+        assert model.actuator("gripper_fingers").id >= 0
+    for name in ("scene_ur5e_2f85.xml", "scene_desktop_pick_place_2f85.xml"):
+        model = mujoco.MjModel.from_xml_path(str(PROJECT_ROOT / "scenes" / name))
+        assert model.body("gripper_base_mount").id >= 0

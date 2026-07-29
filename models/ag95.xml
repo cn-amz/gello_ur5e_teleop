@@ -72,7 +72,7 @@
   <actuator>
     <!-- 0=open, 255=closed.  The scale maps to AG95's 0..0.6524 rad range. -->
     <general name="gripper_fingers" joint="ag95_right_knuckle" ctrlrange="0 255"
-             forcerange="-10 10" gainprm="0.13048 0 0"
-             biasprm="0 -50 -2"/>
+             forcerange="-2 2" gainprm="0.026096 0 0"
+             biasprm="0 -10 -0.5"/>
   </actuator>
 </mujoco>
