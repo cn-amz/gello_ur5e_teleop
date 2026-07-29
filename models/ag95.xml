@@ -20,6 +20,8 @@
 
       <!-- finger 2, AG95 URDF's +X side -->
       <body name="ag95_right_crank" pos="0.016 0 0.10586">
+        <joint name="ag95_right_knuckle" type="hinge" axis="0 -1 0"
+               range="0 0.6524" damping="0.08"/>
         <geom type="mesh" mesh="ag95_crank" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
         <body name="ag95_right_rod" pos="0.0292080077784 0 -0.0227132622407">
           <geom type="mesh" mesh="ag95_rod" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
@@ -34,6 +36,8 @@
 
       <!-- finger 1, AG95 URDF's -X side (rpy Z=3.14) -->
       <body name="ag95_left_crank" pos="-0.016 0 0.10586" quat="0 0 0 1">
+        <joint name="ag95_left_knuckle" type="hinge" axis="0 -1 0"
+               range="0 0.6524" damping="0.08"/>
         <geom type="mesh" mesh="ag95_crank" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
         <body name="ag95_left_rod" pos="0.0292080077784 0 -0.0227132622407">
           <geom type="mesh" mesh="ag95_rod" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
@@ -54,6 +58,21 @@
             type="sphere" size="0.005" rgba="1 0.8 0 1" group="5"/>
       <site name="ag95_pinch" pos="0 0 0.1841352038125"
             type="sphere" size="0.007" rgba="1 0 1 1" group="5"/>
+      <!-- Compatibility name consumed by existing teleop, IK and recorder code. -->
+      <site name="gripper_pinch" pos="0 0 0.1841352038125"
+            type="sphere" size="0.007" rgba="1 0 1 1" group="5"/>
     </body>
   </worldbody>
+
+  <equality>
+    <joint joint1="ag95_right_knuckle" joint2="ag95_left_knuckle"
+           polycoef="0 1 0 0 0"/>
+  </equality>
+
+  <actuator>
+    <!-- 0=open, 255=closed.  The scale maps to AG95's 0..0.6524 rad range. -->
+    <general name="gripper_fingers" joint="ag95_right_knuckle" ctrlrange="0 255"
+             forcerange="-10 10" gainprm="0.13048 0 0"
+             biasprm="0 -50 -2"/>
+  </actuator>
 </mujoco>

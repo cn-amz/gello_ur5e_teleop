@@ -53,12 +53,16 @@
             mass="0.072"/>
 
       <!-- RGB-D camera sensor
-           Camera looks along -Z in local frame.
-           Body +Z → wrist +Y (tool direction = down).
-           Rotate camera -Z → body +Z: 180° around X. -->
+           d435i body uses the physical mesh frame (+X from rear to lens).
+           d435i_optical_center uses OpenCV RGB optical axes:
+           +X right, +Y down, +Z forward. MuJoCo cameras instead use +Y up,
+           -Z forward, hence the fixed camera-axis conversion below. -->
+      <site name="d435i_optical_center" pos="0.04 0 0"
+            quat="-0.5 0.5 -0.5 0.5"
+            type="sphere" size="0.004" rgba="0 0.8 1 1" group="5"/>
       <camera name="d435i_rgb_camera"
               pos="0.04 0 0"
-              quat="0.0 1.0 0.0 0.0"
+              quat="-0.5 -0.5 0.5 0.5"
               mode="fixed"
               fovy="42"
               resolution="640 480"/>

@@ -56,3 +56,36 @@ def test_operation_guide_documents_ag95_viewer():
     guide = (PROJECT_ROOT / "docs" / "OPERATION.md").read_text(encoding="utf-8")
     assert "python teleop/view_ag95_geometry.py" in guide
     assert "单位变换" in guide
+
+
+def test_calibrated_d435i_optical_site_matches_park_transform():
+    import mujoco
+    from teleop.sim_mounts import (
+        PARK_FLANGE_T_D435I_OPTICAL,
+        mount_ag95_at_flange,
+        mount_calibrated_d435i,
+    )
+
+    model = mujoco.MjModel.from_xml_path(str(scene_path()))
+    data = mujoco.MjData(model)
+    mount_ag95_at_flange(model)
+    mount_calibrated_d435i(model)
+    mujoco.mj_forward(model, data)
+    flange_id = model.site("attachment_site").id
+    optical_id = model.site("d435i_optical_center").id
+    rotation = data.site_xmat[flange_id].reshape(3, 3).T @ data.site_xmat[optical_id].reshape(3, 3)
+    translation = data.site_xmat[flange_id].reshape(3, 3).T @ (
+        data.site_xpos[optical_id] - data.site_xpos[flange_id]
+    )
+    measured = np.eye(4)
+    measured[:3, :3] = rotation
+    measured[:3, 3] = translation
+    assert np.allclose(measured, PARK_FLANGE_T_D435I_OPTICAL, atol=1e-9)
+
+
+def test_ag95_exposes_existing_gripper_control_api():
+    import mujoco
+
+    model = mujoco.MjModel.from_xml_path(str(scene_path()))
+    assert model.actuator("gripper_fingers").id >= 0
+    assert model.site("gripper_pinch").id >= 0
