@@ -22,6 +22,7 @@ Controls:
     Ctrl+C   Quit
 """
 
+import os
 import time
 import numpy as np
 import mujoco
@@ -40,7 +41,8 @@ except ImportError:
     print("[Warning] dynamixel_sdk not available — GELLO hardware disabled")
 
 # ── Paths ──────────────────────────────────────────────────────────
-SCENE_XML = "scenes/scene_desktop_pick_place.xml"
+SCENE_XML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "scenes", "scene_desktop_pick_place.xml")
 
 # ── Joint mapping ──────────────────────────────────────────────────
 GELLO_TO_UR5E_MAP = [0, 1, 2, 3, 4, 5]

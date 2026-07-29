@@ -146,7 +146,7 @@ class GelloTeleop:
         mount_ag95_at_flange(self.model)
         mount_calibrated_d435i(self.model)
 
-        # Gripper actuator (Robotiq 2F-85, ctrlrange 0=open 255=closed)
+        # AG95 compatibility actuator, ctrlrange 0=open 255=closed.
         self.gripper_actuator_id = self.model.actuator("gripper_fingers").id
 
         # D435i camera ID (for switching view)

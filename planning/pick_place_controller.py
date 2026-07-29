@@ -40,7 +40,8 @@ import mujoco
 import mujoco.viewer
 
 # ── Paths ──────────────────────────────────────────────────────────
-SCENE_XML = "scenes/scene_desktop_pick_place.xml"
+SCENE_XML = str(Path(__file__).resolve().parents[1] / "scenes" /
+                "scene_desktop_pick_place.xml")
 
 # ── Scene Constants (must match scene XML) ─────────────────────────
 TABLE_Z = 0.60
@@ -69,7 +70,7 @@ SPAWN_Z = TABLE_Z + 0.07
 DLS_LAMBDA = 0.1
 
 # ── Controller Parameters ──────────────────────────────────────────
-PINCH_Z_OFFSET = 0.15        # m — gripper_pinch is ~15cm below attachment_site
+PINCH_Z_OFFSET = 0.1841352   # m — AG95 gripper_pinch offset from attachment_site
 APPROACH_HEIGHT = 0.10       # m above object center for approach (pinch-relative)
 GRASP_Z_OFFSET = 0.0         # m offset from object center (0 = center, pinch-relative)
 LIFT_HEIGHT = 0.15           # m to lift above grasp point

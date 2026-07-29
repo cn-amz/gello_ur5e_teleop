@@ -1,7 +1,7 @@
 """
 Gymnasium RL Environment: MuJoCo Desktop Pick-and-Place
 
-UR5e + Robotiq 2F-85 + D435i on a large desk with 4 graspable objects.
+UR5e + DH Robotics AG95 + calibrated D435i on a large desk with 4 graspable objects.
 Action space: delta end-effector position [dx, dy, dz] + gripper command.
 Observation space: EE pose, gripper state, target object, distractor objects, bin.
 

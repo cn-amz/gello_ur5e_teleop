@@ -33,7 +33,8 @@ import mujoco
 import mujoco.viewer
 
 # ── Paths ──────────────────────────────────────────────────────────
-SCENE_XML = "scenes/scene_ur5e_gripper.xml"
+SCENE_XML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "scenes", "scene_ur5e_gripper.xml")
 
 # ── Control parameters ─────────────────────────────────────────────
 MAX_LINEAR_VEL  = 0.15   # m/s at full joystick deflection
