@@ -141,7 +141,7 @@ class CalibrationCapture:
         min_sharpness: float,
         max_joint_speed: float,
         frame_cache: LatestFrameCache | None = None,
-        max_frame_age_ns: int = 1_000_000_000,
+        max_frame_age_ns: int = 500_000_000,
     ) -> None:
         self.writer = writer
         self.min_sharpness = float(min_sharpness)
@@ -178,10 +178,11 @@ class CalibrationCapture:
         if (q_rad is None or qd_rad_s is None or tcp_pose is None
                 or state_timestamp is None or frame_timestamp is None):
             return "rejected: invalid state"
-        if state_timestamp < frame_timestamp:
+        # Camera runs at 30 Hz while HardwareStateSampler runs at 20 Hz.
+        # A valid RTDE snapshot may therefore naturally precede the image;
+        # only reject a *large* two-way timestamp skew.
+        if abs(state_timestamp - frame_timestamp) > self.max_frame_age_ns:
             return "rejected: stale state"
-        if state_timestamp - frame_timestamp > self.max_frame_age_ns:
-            return "rejected: stale frame"
         if float(np.max(np.abs(qd_rad_s))) > self.max_joint_speed:
             return "rejected: moving"
 

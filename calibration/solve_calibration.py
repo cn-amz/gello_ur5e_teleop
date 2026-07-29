@@ -354,7 +354,27 @@ def write_result(
     disagreement_translation, disagreement_degrees = transform_distance(
         forward_matrices["park"], forward_matrices["horaud"]
     )
+    # Keep the values an operator normally consumes at the top of the JSON.
     output = {
+        "summary": {
+            "result_transform": result_transform,
+            "recommended_method": "park",
+            "sample_count": sample_count,
+            "rms_reprojection_error_px": float(rms_reprojection_error),
+            "park_horaud_disagreement": {
+                "translation_mm": 1000.0 * disagreement_translation,
+                "rotation_deg": disagreement_degrees,
+            },
+        },
+        "intrinsics": {
+            "camera_matrix": np.asarray(camera_matrix, dtype=np.float64).tolist(),
+            "distortion_coefficients": np.asarray(distortion, dtype=np.float64).reshape(-1).tolist(),
+            "image_size": [int(value) for value in image_size],
+        },
+        "recommended_extrinsics": {
+            "method": "park",
+            **method_payloads["park"],
+        },
         "camera_matrix": np.asarray(camera_matrix, dtype=np.float64).tolist(),
         "distortion": np.asarray(distortion, dtype=np.float64).reshape(-1).tolist(),
         "image_size": [int(value) for value in image_size],
