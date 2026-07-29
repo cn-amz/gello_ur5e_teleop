@@ -142,32 +142,18 @@ class GelloTeleop:
             self.model.actuator(name).id for name in self.actuator_names
         ]
 
-        # Re-parent gripper to UR5e wrist_3_link (avoids weld constraint issues)
-        w3_id = self.model.body("wrist_3_link").id
-        gm_id = self.model.body("gripper_base_mount").id
-        self.model.body_parentid[gm_id] = w3_id
-        # Mount at attachment_site: pos="0 0.1 0" quat="-1 1 0 0"
-        self.model.body_pos[gm_id] = [0.0, 0.1, 0.0]
-        self.model.body_quat[gm_id] = [-1.0, 1.0, 0.0, 0.0]
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
+        mount_ag95_at_flange(self.model)
+        mount_d435i_aligned_to_park(self.model)
 
-        # Re-parent D435i camera to wrist_3_link (above the gripper)
-        cam_id = self.model.body("d435i").id
-        self.model.body_parentid[cam_id] = w3_id
-        # Mount D435i on wrist, looking along tool direction.
-        # Rotation: first Z 180° (flip), then body X +90°.
-        #   Body +X (lenses) → wrist +Y (tool direction = down)
-        #   Body +Z (top) → wrist +X (right)
-        self.model.body_pos[cam_id] = [0.0, 0.13, 0.1]
-        self.model.body_quat[cam_id] = [0.0, 0.0, 0.707107, 0.707107]
-
-        # Gripper actuator (Robotiq 2F-85, ctrlrange 0=open 255=closed)
+        # AG95 compatibility actuator, ctrlrange 0=open 255=closed.
         self.gripper_actuator_id = self.model.actuator("gripper_fingers").id
 
         # D435i camera ID (for switching view)
         self.d435i_camera_id = self.model.camera("d435i_rgb_camera").id
 
         print(f"[MuJoCo] {self.model.njnt} joints, {self.model.nu} actuators "
-              f"(UR5e ×6 + gripper ×1)")
+              f"(UR5e ×6 + AG95 ×1)")
 
         # A scratch MjData for kinematics queries, so the TCP floor check
         # never disturbs the simulation being rendered.

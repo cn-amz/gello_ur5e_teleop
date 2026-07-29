@@ -22,6 +22,7 @@ Controls:
     Ctrl+C   Quit
 """
 
+import os
 import time
 import numpy as np
 import mujoco
@@ -40,7 +41,8 @@ except ImportError:
     print("[Warning] dynamixel_sdk not available — GELLO hardware disabled")
 
 # ── Paths ──────────────────────────────────────────────────────────
-SCENE_XML = "scenes/scene_desktop_pick_place.xml"
+SCENE_XML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "scenes", "scene_desktop_pick_place.xml")
 
 # ── Joint mapping ──────────────────────────────────────────────────
 GELLO_TO_UR5E_MAP = [0, 1, 2, 3, 4, 5]
@@ -116,18 +118,9 @@ class PickPlaceTeleop:
             self.model.actuator(name).id for name in self.actuator_names
         ]
 
-        # Re-parent gripper to UR5e wrist_3_link
-        w3_id = self.model.body("wrist_3_link").id
-        gm_id = self.model.body("gripper_base_mount").id
-        self.model.body_parentid[gm_id] = w3_id
-        self.model.body_pos[gm_id] = [0.0, 0.1, 0.0]
-        self.model.body_quat[gm_id] = [-1.0, 1.0, 0.0, 0.0]
-
-        # Re-parent D435i to wrist_3_link
-        cam_id = self.model.body("d435i").id
-        self.model.body_parentid[cam_id] = w3_id
-        self.model.body_pos[cam_id] = [0.0, 0.13, 0.1]
-        self.model.body_quat[cam_id] = [0.0, 0.0, 0.707107, 0.707107]
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
+        mount_ag95_at_flange(self.model)
+        mount_d435i_aligned_to_park(self.model)
 
         # Gripper actuator
         self.gripper_actuator_id = self.model.actuator("gripper_fingers").id

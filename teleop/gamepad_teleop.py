@@ -33,7 +33,8 @@ import mujoco
 import mujoco.viewer
 
 # ── Paths ──────────────────────────────────────────────────────────
-SCENE_XML = "scenes/scene_ur5e_gripper.xml"
+SCENE_XML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "scenes", "scene_ur5e_gripper.xml")
 
 # ── Control parameters ─────────────────────────────────────────────
 MAX_LINEAR_VEL  = 0.15   # m/s at full joystick deflection
@@ -95,18 +96,10 @@ class GamepadTeleop:
             self.model.jnt_range[self.ur5e_dof_ids[i]][1] for i in range(6)
         ])
 
-        # ── Re-parent gripper to UR5e wrist_3_link ─────────────────
         w3_id = self.model.body("wrist_3_link").id
-        gm_id = self.model.body("gripper_base_mount").id
-        self.model.body_parentid[gm_id] = w3_id
-        self.model.body_pos[gm_id] = [0.0, 0.1, 0.0]
-        self.model.body_quat[gm_id] = [-1.0, 1.0, 0.0, 0.0]
-
-        # ── Re-parent D435i camera to wrist_3_link ─────────────────
-        cam_id = self.model.body("d435i").id
-        self.model.body_parentid[cam_id] = w3_id
-        self.model.body_pos[cam_id] = [0.0, 0.13, 0.1]
-        self.model.body_quat[cam_id] = [0.0, 0.0, 0.707107, 0.707107]
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
+        mount_ag95_at_flange(self.model)
+        mount_d435i_aligned_to_park(self.model)
 
         # ── Body & site IDs for Jacobian ───────────────────────────
         self.wrist3_body_id = w3_id

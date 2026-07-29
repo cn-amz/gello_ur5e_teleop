@@ -3,11 +3,11 @@
             meshdir="../assets;../../code/mujoco_menagerie/robotiq_2f85/assets"/>
 
   <!-- ================================================================
-       UR5e + Robotiq 2F-85 + D435i
+       UR5e + DH Robotics AG95 + D435i
        UR5e base will be repositioned to table height in Python
        ================================================================ -->
   <include file="../../code/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"/>
-  <include file="../models/gripper_2f85.xml"/>
+  <include file="../models/ag95.xml"/>
   <include file="../models/realsense_d435i.xml"/>
 
   <!-- ================================================================
@@ -164,20 +164,9 @@
        Contact exclusions
        ================================================================ -->
   <contact>
-    <!-- Gripper/wrist exclusions -->
-    <exclude body1="wrist_2_link" body2="gripper_base_mount"/>
-    <exclude body1="wrist_2_link" body2="gripper_base"/>
-    <exclude body1="wrist_3_link" body2="gripper_base_mount"/>
-    <exclude body1="wrist_3_link" body2="gripper_base"/>
+    <!-- D435i/wrist exclusions -->
     <exclude body1="wrist_2_link" body2="d435i"/>
     <exclude body1="wrist_3_link" body2="d435i"/>
-    <!-- Gripper self-collisions -->
-    <exclude body1="gripper_base" body2="gripper_left_driver"/>
-    <exclude body1="gripper_base" body2="gripper_right_driver"/>
-    <exclude body1="gripper_base" body2="gripper_left_spring_link"/>
-    <exclude body1="gripper_base" body2="gripper_right_spring_link"/>
-    <exclude body1="gripper_right_coupler" body2="gripper_right_follower"/>
-    <exclude body1="gripper_left_coupler" body2="gripper_left_follower"/>
     <!-- Table leg self-collision avoidance -->
     <exclude body1="table" body2="table"/>
     <!-- UR5e arm vs table (avoid home-pose collisions) -->

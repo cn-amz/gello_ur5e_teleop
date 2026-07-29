@@ -40,7 +40,8 @@ import mujoco
 import mujoco.viewer
 
 # ── Paths ──────────────────────────────────────────────────────────
-SCENE_XML = "scenes/scene_desktop_pick_place.xml"
+SCENE_XML = str(Path(__file__).resolve().parents[1] / "scenes" /
+                "scene_desktop_pick_place.xml")
 
 # ── Scene Constants (must match scene XML) ─────────────────────────
 TABLE_Z = 0.60
@@ -69,7 +70,7 @@ SPAWN_Z = TABLE_Z + 0.07
 DLS_LAMBDA = 0.1
 
 # ── Controller Parameters ──────────────────────────────────────────
-PINCH_Z_OFFSET = 0.15        # m — gripper_pinch is ~15cm below attachment_site
+PINCH_Z_OFFSET = 0.1841352   # m — AG95 gripper_pinch offset from attachment_site
 APPROACH_HEIGHT = 0.10       # m above object center for approach (pinch-relative)
 GRASP_Z_OFFSET = 0.0         # m offset from object center (0 = center, pinch-relative)
 LIFT_HEIGHT = 0.15           # m to lift above grasp point
@@ -105,18 +106,9 @@ class PickPlaceController:
         base_id = self.model.body("base").id
         self.model.body_pos[base_id] = [0.0, 0.0, TABLE_Z]
 
-        # Re-parent gripper + D435i to wrist_3_link
-        w3_id = self.model.body("wrist_3_link").id
-
-        gm_id = self.model.body("gripper_base_mount").id
-        self.model.body_parentid[gm_id] = w3_id
-        self.model.body_pos[gm_id] = [0.0, 0.1, 0.0]
-        self.model.body_quat[gm_id] = [-1.0, 1.0, 0.0, 0.0]
-
-        cam_id = self.model.body("d435i").id
-        self.model.body_parentid[cam_id] = w3_id
-        self.model.body_pos[cam_id] = [0.0, 0.13, 0.1]
-        self.model.body_quat[cam_id] = [0.0, 0.0, 0.707107, 0.707107]
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
+        mount_ag95_at_flange(self.model)
+        mount_d435i_aligned_to_park(self.model)
 
         # ── Index arm joints ───────────────────────────────────
         self.arm_joint_ids = []

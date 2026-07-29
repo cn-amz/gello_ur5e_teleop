@@ -1,0 +1,201 @@
+<mujoco model="ur5e_desktop_pick_place">
+  <compiler angle="radian" autolimits="true"
+            meshdir="../assets;../../code/mujoco_menagerie/robotiq_2f85/assets"/>
+
+  <!-- ================================================================
+       UR5e + Robotiq 2F-85 + D435i
+       UR5e base will be repositioned to table height in Python
+       ================================================================ -->
+  <include file="../../code/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"/>
+  <include file="../models/gripper_2f85.xml"/>
+  <include file="../models/realsense_d435i.xml"/>
+
+  <!-- ================================================================
+       Assets: materials + object meshes (STL files in assets/ dir)
+       ================================================================ -->
+  <asset>
+    <material name="obj_orange"  rgba="0.95 0.55 0.10 1"/>
+    <material name="obj_yellow"  rgba="0.95 0.85 0.10 1"/>
+    <material name="obj_white"   rgba="0.92 0.92 0.88 1"/>
+    <material name="obj_brown"   rgba="0.55 0.35 0.15 1"/>
+    <material name="table_brown" rgba="0.45 0.30 0.18 1"/>
+    <material name="leg_dark"    rgba="0.25 0.18 0.10 1"/>
+    <material name="bin_green"   rgba="0.15 0.55 0.20 0.9"/>
+    <material name="bin_wall"    rgba="0.10 0.45 0.15 0.4"/>
+
+    <texture type="skybox" builtin="gradient" rgb1="0.4 0.55 0.7" rgb2="0.1 0.15 0.2"
+             width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge"
+             rgb1="0.25 0.30 0.35" rgb2="0.18 0.22 0.28" markrgb="0.5 0.5 0.5"
+             width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true"
+              texrepeat="5 5" reflectance="0.15"/>
+
+    <!-- Object STL meshes (2 cylindrical objects) -->
+    <mesh name="bottle_mesh" file="bottle.stl" scale="1.0 1.0 1.0"/>
+    <mesh name="cup_mesh" file="cup.stl" scale="1.0 1.0 1.0"/>
+  </asset>
+
+  <!-- ================================================================
+       Worldbody: floor + large table + bin + 4 objects
+       UR5e base at [0, 0, TABLE_Z] — repositioned in Python init
+       ================================================================ -->
+  <worldbody>
+    <!-- Lighting -->
+    <light pos="0.2 0 1.8" dir="0 0 -1" directional="true" diffuse="0.8 0.8 0.8"/>
+    <light pos="-0.5 0.5 1.0" directional="false" diffuse="0.15 0.15 0.15"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
+
+    <!-- ============================================================
+         World Coordinate Axes (for reference)
+         Red=X, Green=Y, Blue=Z, length 0.15m
+         ============================================================ -->
+    <body name="world_axes" pos="0 0 0" mocap="true">
+      <geom name="axis_x" type="cylinder" size="0.004" fromto="0 0 0.005  0.15 0 0.005"
+            material="obj_orange" contype="0" conaffinity="0"/>
+      <geom name="axis_y" type="cylinder" size="0.004" fromto="0 0 0.005  0 0.15 0.005"
+            material="bin_green" contype="0" conaffinity="0"/>
+      <geom name="axis_z" type="cylinder" size="0.004" fromto="0 0 0  0 0 0.15"
+            material="obj_white" contype="0" conaffinity="0"/>
+    </body>
+
+    <!-- ============================================================
+         Scene Overview Camera (fixed, wide-angle)
+         Positioned 2m in front of table, elevated at z=1.8m.
+         Wide 95° HFOV captures the entire 1.275m table + UR5e arm.
+         ============================================================ -->
+    <camera name="scene_overview"
+            pos="0 -2.0 1.8"
+            quat="0.898 0.441 0 0"
+            mode="fixed"
+            fovy="60"
+            resolution="1280 720"/>
+
+    <!-- Visual marker for the overview camera position -->
+    <body name="scene_overview_marker" pos="0 -2.0 1.8" mocap="true">
+      <geom name="cam_marker_sphere" type="sphere" size="0.025"
+            material="obj_yellow" contype="0" conaffinity="0"/>
+      <!-- Lens direction indicator: points along view direction toward table center -->
+      <geom name="cam_marker_lens" type="cylinder" size="0.008"
+            fromto="0 0 0  0 0.10 -0.08"
+            material="obj_orange" contype="0" conaffinity="0"/>
+    </body>
+
+    <!-- ============================================================
+         Large Desktop Table: 1.275m × 0.9m × 0.03m (1.5× original)
+         Top surface at z = 0.6m. Center at [0.0, -0.45, 0.6].
+         Spans: x in [-0.6375, 0.6375], y in [-0.9, 0.0]
+         UR5e at [0,0,0.6] sits at center of back edge (y=0), arm reaches -Y
+         ============================================================ -->
+    <body name="table" pos="0 0 0">
+      <!-- Table top -->
+      <geom name="table_top" type="box" size="0.6375 0.45 0.015"
+            pos="0.0 -0.45 0.60" material="table_brown"
+            friction="0.6 0.3 0.1"/>
+      <!-- 4 legs (floor to table underside at z=0.585) -->
+      <geom name="leg_fl" type="cylinder" size="0.018"
+            fromto="-0.61 -0.87 0.0  -0.61 -0.87 0.585"
+            material="leg_dark"/>
+      <geom name="leg_fr" type="cylinder" size="0.018"
+            fromto="-0.61 -0.03 0.0  -0.61 -0.03 0.585"
+            material="leg_dark"/>
+      <geom name="leg_bl" type="cylinder" size="0.018"
+            fromto=" 0.61 -0.87 0.0   0.61 -0.87 0.585"
+            material="leg_dark"/>
+      <geom name="leg_br" type="cylinder" size="0.018"
+            fromto=" 0.61 -0.03 0.0   0.61 -0.03 0.585"
+            material="leg_dark"/>
+      <!-- Cross braces -->
+      <geom name="brace_n" type="cylinder" size="0.008"
+            fromto="-0.59 -0.85 0.15  0.59 -0.85 0.15"
+            material="leg_dark"/>
+      <geom name="brace_s" type="cylinder" size="0.008"
+            fromto="-0.59 -0.05 0.15  0.59 -0.05 0.15"
+            material="leg_dark"/>
+    </body>
+
+    <!-- ============================================================
+         Target Bin: on the front-right of table (in -Y zone)
+         Inner: ~12cm × 10cm × 4cm, floor at z=0.616
+         ============================================================ -->
+    <body name="bin" pos="0 0 0">
+      <geom name="bin_floor" type="box" size="0.11 0.09 0.003"
+            pos="0.35 -0.70 0.616" material="bin_green"/>
+      <geom name="bin_wall_n" type="box" size="0.11 0.004 0.025"
+            pos="0.35 -0.61 0.644" material="bin_wall"/>
+      <geom name="bin_wall_s" type="box" size="0.11 0.004 0.025"
+            pos="0.35 -0.79 0.644" material="bin_wall"/>
+      <geom name="bin_wall_e" type="box" size="0.004 0.09 0.025"
+            pos="0.46 -0.70 0.644" material="bin_wall"/>
+      <geom name="bin_wall_w" type="box" size="0.004 0.09 0.025"
+            pos="0.24 -0.70 0.644" material="bin_wall"/>
+    </body>
+
+    <!-- ============================================================
+         Manipulation Objects (2 cylindrical objects with free joints)
+         Spawned 3cm above table surface in -Y reachable zone
+         ============================================================ -->
+
+    <!-- 1. Medicine Bottle (orange) - 5.5×5.9×16cm mesh -->
+    <body name="bottle" pos="-0.15 -0.30 0.67">
+      <joint name="bottle_free" type="free" damping="0.3"/>
+      <inertial mass="0.04" pos="0 0 0.015" diaginertia="9.3e-05 9.3e-05 1.57e-05"/>
+      <geom name="bottle_visual" type="mesh" mesh="bottle_mesh"
+            material="obj_orange" contype="0" conaffinity="0" group="2"/>
+      <geom name="bottle_collision" type="cylinder" size="0.028 0.08"
+            pos="0 0 0.015" friction="0.7 0.3 0.1" group="3"
+            solimp="0.998 0.998 0.001" solref="0.002 1"/>
+    </body>
+
+    <!-- 2. Cup (white) - 8.5×8.5×10cm mesh -->
+    <body name="cup" pos="0.20 -0.50 0.66">
+      <joint name="cup_free" type="free" damping="0.3"/>
+      <inertial mass="0.03" pos="0 0 0" diaginertia="3.7e-05 3.7e-05 2.4e-05"/>
+      <geom name="cup_visual" type="mesh" mesh="cup_mesh"
+            material="obj_white" contype="0" conaffinity="0" group="2"/>
+      <geom name="cup_collision" type="cylinder" size="0.04 0.05"
+            pos="0 0 0" friction="0.6 0.2 0.1" group="3"
+            solimp="0.998 0.998 0.001" solref="0.002 1"/>
+    </body>
+
+  </worldbody>
+
+  <!-- ================================================================
+       Contact exclusions
+       ================================================================ -->
+  <contact>
+    <!-- Gripper/wrist exclusions -->
+    <exclude body1="wrist_2_link" body2="gripper_base_mount"/>
+    <exclude body1="wrist_2_link" body2="gripper_base"/>
+    <exclude body1="wrist_3_link" body2="gripper_base_mount"/>
+    <exclude body1="wrist_3_link" body2="gripper_base"/>
+    <exclude body1="wrist_2_link" body2="d435i"/>
+    <exclude body1="wrist_3_link" body2="d435i"/>
+    <!-- Gripper self-collisions -->
+    <exclude body1="gripper_base" body2="gripper_left_driver"/>
+    <exclude body1="gripper_base" body2="gripper_right_driver"/>
+    <exclude body1="gripper_base" body2="gripper_left_spring_link"/>
+    <exclude body1="gripper_base" body2="gripper_right_spring_link"/>
+    <exclude body1="gripper_right_coupler" body2="gripper_right_follower"/>
+    <exclude body1="gripper_left_coupler" body2="gripper_left_follower"/>
+    <!-- Table leg self-collision avoidance -->
+    <exclude body1="table" body2="table"/>
+    <!-- UR5e arm vs table (avoid home-pose collisions) -->
+    <exclude body1="forearm_link" body2="table"/>
+    <exclude body1="wrist_1_link" body2="table"/>
+    <exclude body1="wrist_2_link" body2="table"/>
+    <exclude body1="wrist_3_link" body2="table"/>
+  </contact>
+
+  <!-- ================================================================
+       View settings
+       ================================================================ -->
+  <statistic center="0.0 -0.45 0.60" extent="1.8"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.1 0.1 0.1" specular="0 0 0"/>
+    <rgba haze="0.1 0.15 0.2 1"/>
+    <global azimuth="160" elevation="-25"/>
+  </visual>
+
+</mujoco>
