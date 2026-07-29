@@ -191,4 +191,3 @@ python -m pytest teleop/test_ag95_geometry.py teleop/real/test_sim_regression.py
 git add docs/OPERATION.md teleop/test_ag95_geometry.py
 git commit -m "docs: add AG95 geometry viewer command"
 ```
-
