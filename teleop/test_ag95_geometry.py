@@ -28,3 +28,25 @@ def test_ag95_scene_loads_and_exposes_reference_sites():
     assert model.body("ag95_base_link").id >= 0
     for name in ("attachment_site", "ag95_left_tip", "ag95_right_tip", "ag95_pinch"):
         assert model.site(name).id >= 0
+
+
+def test_default_mount_reports_pinch_relative_to_flange():
+    import mujoco
+    from teleop.view_ag95_geometry import (
+        configure_ag95_default_mount,
+        describe_ag95_geometry,
+        load_default_ag95_scene,
+    )
+
+    model, data = load_default_ag95_scene()
+    configure_ag95_default_mount(model)
+    mujoco.mj_forward(model, data)
+    report = describe_ag95_geometry(model, data)
+    assert "attachment_site_T_ag95_pinch" in report
+    assert "distance=" in report
+    flange_id = model.site("attachment_site").id
+    pinch_id = model.site("ag95_pinch").id
+    offset = data.site_xmat[flange_id].reshape(3, 3).T @ (
+        data.site_xpos[pinch_id] - data.site_xpos[flange_id]
+    )
+    assert np.allclose(offset, [0.0, 0.0, 0.1841352038125])
