@@ -142,9 +142,9 @@ class GelloTeleop:
             self.model.actuator(name).id for name in self.actuator_names
         ]
 
-        from teleop.sim_mounts import mount_ag95_at_flange, mount_legacy_d435i
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
         mount_ag95_at_flange(self.model)
-        mount_legacy_d435i(self.model)
+        mount_d435i_aligned_to_park(self.model)
 
         # AG95 compatibility actuator, ctrlrange 0=open 255=closed.
         self.gripper_actuator_id = self.model.actuator("gripper_fingers").id

@@ -88,6 +88,34 @@ def test_legacy_d435i_optical_site_restores_original_simulation_pose():
     assert np.allclose(measured, expected, atol=2e-6)
 
 
+def test_aligned_d435i_matches_park_after_legacy_axis_conversion():
+    import mujoco
+    from teleop.sim_mounts import (
+        LEGACY_SITE_T_OPENCV,
+        PARK_FLANGE_T_D435I_OPTICAL,
+        mount_ag95_at_flange,
+        mount_d435i_aligned_to_park,
+    )
+
+    model = mujoco.MjModel.from_xml_path(str(scene_path()))
+    data = mujoco.MjData(model)
+    mount_ag95_at_flange(model)
+    mount_d435i_aligned_to_park(model)
+    mujoco.mj_forward(model, data)
+    flange_id = model.site("attachment_site").id
+    optical_id = model.site("d435i_optical_center").id
+    site_transform = np.eye(4)
+    site_transform[:3, :3] = (
+        data.site_xmat[flange_id].reshape(3, 3).T
+        @ data.site_xmat[optical_id].reshape(3, 3)
+    )
+    site_transform[:3, 3] = data.site_xmat[flange_id].reshape(3, 3).T @ (
+        data.site_xpos[optical_id] - data.site_xpos[flange_id]
+    )
+    assert np.allclose(site_transform @ LEGACY_SITE_T_OPENCV,
+                       PARK_FLANGE_T_D435I_OPTICAL, atol=1e-9)
+
+
 def test_ag95_exposes_existing_gripper_control_api():
     import mujoco
 

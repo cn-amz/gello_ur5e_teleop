@@ -13,6 +13,23 @@ PARK_FLANGE_T_D435I_OPTICAL = np.array([
     [0.0, 0.0, 0.0, 1.0],
 ])
 
+# The original MuJoCo site/render frame has the same origin as the RGB
+# optical frame but differs by a 180-degree rotation about +Y.  Keeping this
+# convention preserves the proven viewer image orientation.
+LEGACY_SITE_T_OPENCV = np.array([
+    [-1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+])
+
+LEGACY_D435I_BODY_T_SITE = np.array([
+    [1.0, 0.0, 0.0, 0.04],
+    [0.0, -1.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+])
+
 
 def _matrix_from_pos_quat(position: np.ndarray, quaternion: np.ndarray) -> np.ndarray:
     rotation_flat = np.empty(9)
@@ -57,3 +74,14 @@ def mount_legacy_d435i(model: mujoco.MjModel) -> None:
     model.body_parentid[body_id] = model.body("wrist_3_link").id
     model.body_pos[body_id] = [0.0, 0.13, 0.10]
     model.body_quat[body_id] = [0.0, 0.0, 0.707107, 0.707107]
+
+
+def mount_d435i_aligned_to_park(model: mujoco.MjModel) -> None:
+    """Align the legacy MuJoCo view convention with the Park OpenCV extrinsic."""
+    parent_id, parent_T_flange = _attachment_in_parent(model)
+    flange_T_legacy_site = PARK_FLANGE_T_D435I_OPTICAL @ np.linalg.inv(
+        LEGACY_SITE_T_OPENCV
+    )
+    parent_T_body = (parent_T_flange @ flange_T_legacy_site
+                     @ np.linalg.inv(LEGACY_D435I_BODY_T_SITE))
+    _set_body_relative_transform(model, "d435i", parent_id, parent_T_body)

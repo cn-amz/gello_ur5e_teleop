@@ -45,9 +45,9 @@ UR5e home 位，打开独立的 **UR5e + AG95 + D435i** MuJoCo 查看器。它�
 
 `gello_teleop.py`、手柄遥操、Pick&Place 遥操、规控 Pick&Place 与 Gym 环境的
 默认仿真现均使用 AG95；保留原来的 0=张开、255=闭合夹爪输入，故 GELLO J6 和
-手柄操作方式不变。腕部 D435i 恢复原先已验证的仿真姿态；Park 法
-`flange_T_d435i` 作为标定参考保存在 `teleop/sim_mounts.py`，用于比较
-“仿真光心相对法兰”与“实机标定光心相对法兰”的 gap，而不再覆盖仿真挂载。
+手柄操作方式不变。腕部 D435i 保持旧 MuJoCo 图像坐标约定，同时通过固定
+`Ry(π)` 坐标转换对齐 Park 法 `flange_T_d435i`；因此转换后的仿真 OpenCV 光学系
+与实机标定光学系重合。详见 `docs/D435I_FRAME_TRACE.md`。
 
 2F-85 没有删除。如需打开旧模型，显式加载
 `scenes/scene_ur5e_2f85.xml` 或 `scenes/scene_desktop_pick_place_2f85.xml`；

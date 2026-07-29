@@ -97,9 +97,9 @@ class GamepadTeleop:
         ])
 
         w3_id = self.model.body("wrist_3_link").id
-        from teleop.sim_mounts import mount_ag95_at_flange, mount_legacy_d435i
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
         mount_ag95_at_flange(self.model)
-        mount_legacy_d435i(self.model)
+        mount_d435i_aligned_to_park(self.model)
 
         # ── Body & site IDs for Jacobian ───────────────────────────
         self.wrist3_body_id = w3_id

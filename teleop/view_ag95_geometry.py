@@ -16,7 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from teleop.ag95_geometry import relative_translation
-from teleop.sim_mounts import mount_ag95_at_flange, mount_legacy_d435i
+from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
 from teleop.gello_teleop import UR5E_HOME
 
 
@@ -24,9 +24,9 @@ SCENE_XML = PROJECT_ROOT / "scenes" / "scene_ur5e_ag95_d435i.xml"
 
 
 def configure_ag95_default_mount(model: mujoco.MjModel) -> None:
-    """Apply the shared default AG95 and original verified D435i wrist pose."""
+    """Apply the shared default AG95 and Park-aligned D435i wrist pose."""
     mount_ag95_at_flange(model)
-    mount_legacy_d435i(model)
+    mount_d435i_aligned_to_park(model)
 
 
 def load_default_ag95_scene() -> tuple[mujoco.MjModel, mujoco.MjData]:
