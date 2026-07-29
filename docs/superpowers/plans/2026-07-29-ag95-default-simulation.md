@@ -78,4 +78,3 @@ Files:
 - [ ] Step 3: Document AG95 default simulation, Park D435i extrinsic, and explicit 2F-85 legacy paths.
 - [ ] Step 4: Run all AG95 checks, python teleop/real/run_tests.py, and git diff --check master...HEAD.
 - [ ] Step 5: Commit: git commit -m "docs: describe AG95 default simulation"
-
