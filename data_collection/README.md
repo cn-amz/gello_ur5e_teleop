@@ -17,11 +17,11 @@ cd ~/CodeSpcae/gello_teleop
 python teleop/gello_teleop.py --target mirror --record-dir data
 ```
 
-复位目标是与 GELLO 映射配对的六轴位置 `[-90°, -90°, -90°, -90°, +90°, 0°]`。复位脚本只使用受控 `moveJ`；若回 HOME 失败，夹爪不会张开。每次程序运行会形成一个原始 session，因此当前采集流程应“一次启动 = 一条完整示范”，完成后 `Ctrl+C` 写入该条轨迹的 `summary.json`，复位并开始下一条。
+复位目标是与 GELLO 映射配对的六轴位置 `[-90°, -90°, -90°, -90°, +90°, 0°]`。复位脚本只使用受控 `moveJ`；若回 HOME 失败，夹爪不会张开。程序启动后会先打开相机，但只有 GELLO 与 UR5e 对齐并按下接入键（`mirror` 为 MuJoCo 窗口的 `Space`，`real` 为控制终端的 `Enter`）后才创建一个原始 session 并开始保存。未接入、对齐被拒绝或初始化失败不会创建空目录；一次成功接入到 `Ctrl+C` 为一条完整示范。完成后 `Ctrl+C` 写入该条轨迹的 `summary.json`，复位并开始下一条。
 
 `--record-dir` 必须搭配 `--target real` 或 `--target mirror`。若 D435i/`pyrealsense2` 未就绪，程序会明确失败；这避免产生“看似完整、实际缺相机”的示教。
 
-每次运行创建 `session_YYYYmmdd_HHMMSS/`：
+每次**成功接入**创建 `session_YYYYmmdd_HHMMSS/`：
 
 ```text
 session.json             # 采集元数据、格式版本、相机内参与深度尺度
