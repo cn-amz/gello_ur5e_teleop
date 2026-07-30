@@ -23,6 +23,7 @@ SUITES = [
     ("data recorder (offline)", ["../../data_collection/test_recorder.py"]),
     ("safety filter", ["safety.py", "--selftest"]),
     ("DH gripper (offline)", ["dh_gripper.py", "--selftest", "--offline-only"]),
+    ("reset command (offline)", ["test_reset_robot.py"]),
     ("real backends", ["test_backends.py"]),
     ("engagement rules", ["test_engagement.py"]),
     ("sim regression", ["test_sim_regression.py"]),
