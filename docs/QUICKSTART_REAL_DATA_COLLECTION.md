@@ -34,14 +34,21 @@ python teleop/real/run_tests.py
 # L1：真实硬件只读检查
 python -m teleop.real.check_hardware
 
+# 每条轨迹先回到配对 HOME。第一条命令只预览，第二条才实际运动：
+# 机械臂到达 HOME 后，夹爪会自动张开。
+python -m teleop.real.reset_robot
+python -m teleop.real.reset_robot --execute
+
 # L2：完整连接和滤波，但绝不向机械臂发运动指令
-python teleop/gello_teleop.py --target mirror --dry-run --camera-preview
+python teleop/gello_teleop.py --target mirror --dry-run --no-gripper --camera-preview
 
 # L3：真机遥操、双相机预览并录制
 python teleop/gello_teleop.py --target mirror --record-dir data --camera-preview
 ```
 
 双相机预览在独立 OpenCV 窗口运行，不会阻塞 50 Hz 控制环。腕部 D435i 在左，外置相机在右；若外置相机路径发生变化，用 `--external-camera /dev/v4l/by-id/...` 显式指定。
+
+复位脚本的 HOME 是与 GELLO 映射配对的六轴位置 `[-90°, -90°, -90°, -90°, +90°, 0°]`。它只用受控 `moveJ`，不会使用流式 `servoJ`；若回 HOME 失败，夹爪不会张开。若夹爪内仍夹有物体，执行 `--execute` 前应确认该物体可在 HOME 位安全释放。
 
 ## 3. 接入、操作与退出
 

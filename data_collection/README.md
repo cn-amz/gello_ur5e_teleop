@@ -2,13 +2,22 @@
 
 本目录的目标是先把腕部 D435i、固定外置 RGB 相机、DH AG-100、UR5e 和 GELLO 的数据在同一主机时钟下完整连通。最终训练数据格式已确定为 **LeRobot v3.0**；本目录保留的是可审计、无损的 staging 格式，随后转换为 LeRobot，避免采集时因视频编码或重采样策略丢失信息。采集只读传感器状态；不会新增任何 UR5e 或夹爪运动命令。
 
-启动真机遥操并录制：
+每条抓取放置轨迹都从同一初始状态开始。完成 L0/L1 检查后，先预览复位计划，再显式执行 HOME 复位；机械臂到达 HOME 后，夹爪会自动张开：
+
+```bash
+python -m teleop.real.reset_robot
+python -m teleop.real.reset_robot --execute
+```
+
+然后启动真机遥操并录制：
 
 ```bash
 conda activate smolvla_ur5e
 cd ~/CodeSpcae/gello_teleop
 python teleop/gello_teleop.py --target mirror --record-dir data
 ```
+
+复位目标是与 GELLO 映射配对的六轴位置 `[-90°, -90°, -90°, -90°, +90°, 0°]`。复位脚本只使用受控 `moveJ`；若回 HOME 失败，夹爪不会张开。每次程序运行会形成一个原始 session，因此当前采集流程应“一次启动 = 一条完整示范”，完成后 `Ctrl+C` 写入该条轨迹的 `summary.json`，复位并开始下一条。
 
 `--record-dir` 必须搭配 `--target real` 或 `--target mirror`。若 D435i/`pyrealsense2` 未就绪，程序会明确失败；这避免产生“看似完整、实际缺相机”的示教。
 
