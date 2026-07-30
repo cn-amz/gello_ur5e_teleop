@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 import numpy as np
 
 from teleop.gello_teleop import (GelloTeleop, UR5E_HOME, JOINT_OFFSETS,
-                                 JOINT_SCALES)
+                                 JOINT_SCALES, main, parse_args)
 from teleop.real.backends import TeleopBackend
 
 MEASURED = UR5E_HOME + np.radians([3.0, -2.0, 1.0, 0.0, 0.0, 0.0])
@@ -84,6 +84,20 @@ def check(label, cond):
     print(("  [ok]   " if cond else "  [FAIL] ") + label)
     if not cond: fails += 1
 
+print("[0] recording task names are required and path-safe")
+args = parse_args(["--target", "mirror", "--record-dir", "data",
+                   "--task", "pick_banana"])
+check("valid task is accepted", args.task == "pick_banana")
+try:
+    parse_args(["--record-dir", "data", "--task", "Pick Banana"])
+except SystemExit as exc:
+    invalid_task_rejected = exc.code == 2
+else:
+    invalid_task_rejected = False
+check("uppercase and spaces are rejected", invalid_task_rejected)
+check("recording without a task exits before hardware setup",
+      main(["--target", "real", "--record-dir", "data"]) == 2)
+
 print("[1] real mode never auto-engages, even perfectly aligned")
 t = make([0]*6); thr, ramp, auto = t.engage_params()
 check("auto disabled", auto is False)
@@ -97,10 +111,14 @@ t = make([0]*6)
 camera_start_calls = []
 t._start_camera_streams = lambda external, preview=False: camera_start_calls.append(
     (external, preview))
-t.prepare_recording("/tmp/unused-session-root", "/dev/video0", preview=True)
+t.prepare_recording("/tmp/unused-session-root", task="pick_banana",
+                    external_camera="/dev/video0", preview=True)
 check("camera streams started for preview", camera_start_calls == [("/dev/video0", True)])
 check("no recorder before successful engagement", t.recorder is None)
 check("recording marked prepared", t._recording_prepared is True)
+check("prepared root is scoped to the task",
+      t._recording_output_root == "/tmp/unused-session-root/pick_banana")
+check("task is retained for session metadata", t._recording_task == "pick_banana")
 
 print("[2] manual engage refused when misaligned (20deg > 10deg limit)")
 t = make([20,0,0,0,0,0]); thr, ramp, auto = t.engage_params()
