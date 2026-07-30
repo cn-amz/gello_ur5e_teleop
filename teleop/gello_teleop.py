@@ -193,6 +193,8 @@ class GelloTeleop:
         self.external_camera_stream = None
         self.camera_preview = None
         self.state_sampler = None
+        self._recording_prepared = False
+        self._recording_output_root = None
 
     # ── Real-data collection ─────────────────────────────────────
 
@@ -227,14 +229,33 @@ class GelloTeleop:
             raise ValueError("--camera-preview requires --target real or mirror")
         self._start_camera_streams(external_camera, preview=True)
 
-    def start_recording(self, output_root, external_camera=None, preview=False):
-        """Start non-blocking D435i + hardware-state capture.
+    def prepare_recording(self, output_root, external_camera=None, preview=False):
+        """Open cameras for recording, without creating a session yet.
 
-        This is deliberately available only after the backend and GELLO have
-        connected. It adds read-only feedback traffic and no motion path.
+        The operator still has to align GELLO and explicitly engage teleop.
+        Until that succeeds camera callbacks only feed the optional preview,
+        so an abandoned or refused attempt leaves no empty session directory.
         """
         if not self.backend.is_real:
             raise ValueError("--record-dir requires --target real or mirror")
+        if self._recording_prepared or self.recorder is not None:
+            raise RuntimeError("recording is already prepared or active")
+        self._recording_output_root = output_root
+        try:
+            self._start_camera_streams(external_camera, preview=preview)
+        except Exception:
+            self.stop_recording()
+            raise
+        self._recording_prepared = True
+        print("[Record] Cameras ready. Align GELLO, then press SPACE/ENTER "
+              "to begin saving a session.")
+
+    def start_recording(self):
+        """Create the session after a successful manual engagement request."""
+        if not self._recording_prepared:
+            raise RuntimeError("recording was not prepared")
+        if self.camera_stream is None or self.external_camera_stream is None:
+            raise RuntimeError("recording cameras are not running")
         from data_collection import SessionRecorder
         from data_collection.recorder import HardwareStateSampler
 
@@ -248,10 +269,10 @@ class GelloTeleop:
             "joint_convention": "sim convention used by gello_teleop / RTDE wrapper",
             "gripper_present": gripper is not None,
         }
-        self.recorder = SessionRecorder(output_root, target=self.backend.name)
+        self.recorder = SessionRecorder(self._recording_output_root,
+                                        target=self.backend.name)
         self.recorder.start(metadata)
         try:
-            self._start_camera_streams(external_camera, preview=preview)
             calibration = self.camera_stream._calibration
             # Persist calibration returned after opening the actual device;
             # it is the authoritative depth scale for this session.
@@ -267,6 +288,8 @@ class GelloTeleop:
         except Exception:
             self.stop_recording()
             raise
+        self._recording_prepared = False
+        print(f"[Record] Session started: {self.recorder.path}")
 
     def _record_tick(self, phase, gello_angles, requested_q, gripper_ctrl, engaged):
         if getattr(self, "recorder", None) is None:
@@ -279,6 +302,8 @@ class GelloTeleop:
                                   engaged)
 
     def stop_recording(self):
+        self._recording_prepared = False
+        self._recording_output_root = None
         if getattr(self, "camera_preview", None) is not None:
             self.camera_preview.stop()
             self.camera_preview = None
@@ -647,18 +672,30 @@ class GelloTeleop:
 
                         if auto or (manual and aligned):
                             flags["engage"] = False
-                            engaged = True
-                            engage_start = time.time()
-                            ramp_start_ctrl = np.asarray(reference,
-                                                         dtype=np.float64).copy()
-                            # Reset smoothing so the first map_joints call
-                            # starts from where the arm actually is.
-                            self.prev_angles = ramp_start_ctrl.copy()
-                            self.backend.engage(ramp_start_ctrl)
-                            tag = "auto-aligned" if auto else "manual"
-                            print(f"\n[Teleop] ENGAGED ({tag})!"
-                                  f" Ramping {ramp_time:.1f}s...")
-                            print("=" * 60)
+                            recording_ready = True
+                            if getattr(self, "_recording_prepared", False):
+                                try:
+                                    # A session must exist before any real
+                                    # arm motion is armed. If storage or a
+                                    # camera fails here, remain in WAITING.
+                                    self.start_recording()
+                                except Exception as exc:
+                                    recording_ready = False
+                                    print("\n[Record] Cannot begin session; "
+                                          f"teleop remains disengaged: {exc}")
+                            if recording_ready:
+                                engaged = True
+                                engage_start = time.time()
+                                ramp_start_ctrl = np.asarray(reference,
+                                                             dtype=np.float64).copy()
+                                # Reset smoothing so the first map_joints call
+                                # starts from where the arm actually is.
+                                self.prev_angles = ramp_start_ctrl.copy()
+                                self.backend.engage(ramp_start_ctrl)
+                                tag = "auto-aligned" if auto else "manual"
+                                print(f"\n[Teleop] ENGAGED ({tag})!"
+                                      f" Ramping {ramp_time:.1f}s...")
+                                print("=" * 60)
                 elif not engaged:
                     # No GELLO reading this frame. Swallowing the engage
                     # request silently here is indistinguishable on screen
@@ -921,10 +958,11 @@ def main(argv=None):
                 except ImportError:
                     DEFAULT_EXTERNAL_CAMERA = None
                 args.external_camera = DEFAULT_EXTERNAL_CAMERA
-            teleop.start_recording(args.record_dir, args.external_camera,
-                                   preview=args.camera_preview)
+            teleop.prepare_recording(args.record_dir, args.external_camera,
+                                     preview=args.camera_preview)
         except Exception as exc:
-            print(f"\n[Record] Cannot start complete data capture: {exc}")
+            print(f"\n[Record] Cannot prepare data capture: {exc}")
+            teleop.stop_recording()
             teleop.backend.close()
             if teleop.gello_connected:
                 teleop.gello.disconnect()

@@ -52,17 +52,19 @@ python teleop/gello_teleop.py --target mirror --record-dir data --camera-preview
 
 ## 3. 接入、操作与退出
 
-程序启动后处于 `WAITING`，此时机械臂不会跟随 GELLO：先把 GELLO 六轴摆到与 UR5e 当前关节角相差 **10°以内**，点击 MuJoCo 窗口，然后按 **Space** 接入。接入后约 2 秒平滑过渡到跟随。
+程序启动后处于 `WAITING`，此时机械臂不会跟随 GELLO：先把 GELLO 六轴摆到与 UR5e 当前关节角相差 **10°以内**，点击 MuJoCo 窗口，然后按 **Space** 接入。`--target real` 无 MuJoCo 窗口时，在控制终端按 **Enter** 接入。接入后约 2 秒平滑过渡到跟随。
+
+带 `--record-dir` 时，程序启动只会打开两路相机和可选预览，**不会**创建 `data/session_*`，也不会写入图片或机器人状态。仅当 Space/Enter 接入请求通过对齐检查后，才会创建 session 并开始保存；若未接入、对齐被拒绝或录制初始化失败，不会留下空会话目录。终端会打印实际创建的 session 路径。
 
 - `G`：切换夹爪开/关。
 - `Esc`：立即脱离遥操；`Q` / `Esc` 可关闭相机预览。
-- `Ctrl+C`：正常退出；程序会停止 servo 与控制脚本。
+- `Ctrl+C`：结束本条示范并正常退出；程序会停止 servo、相机与控制脚本，并写入 `summary.json`。
 
 第一次使用或现场异常时，立即使用急停；不要为了“测试”绕过软件安全限幅。
 
 ## 4. 录制后检查与转换
 
-退出后，最新会话位于 `data/session_*/`。先检查 `summary.json` 内的 dropped 计数；确认可接受后转换：
+成功接入并退出后，最新会话位于 `data/session_*/`。先检查 `summary.json` 内的 dropped 计数；确认可接受后转换：
 
 ```bash
 python data_collection/convert_to_lerobot.py data/session_YYYYmmdd_HHMMSS \
