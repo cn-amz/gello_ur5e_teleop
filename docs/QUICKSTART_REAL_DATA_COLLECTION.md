@@ -43,7 +43,10 @@ python -m teleop.real.reset_robot --execute
 python teleop/gello_teleop.py --target mirror --dry-run --no-gripper --camera-preview
 
 # L3：真机遥操、双相机预览并录制
-python teleop/gello_teleop.py --target mirror --record-dir data --camera-preview
+python teleop/gello_teleop.py --target mirror \
+  --record-dir data \
+  --camera-preview \
+  --task pick_banana
 ```
 
 双相机预览在独立 OpenCV 窗口运行，不会阻塞 50 Hz 控制环。腕部 D435i 在左，外置相机在右；若外置相机路径发生变化，用 `--external-camera /dev/v4l/by-id/...` 显式指定。
@@ -54,7 +57,7 @@ python teleop/gello_teleop.py --target mirror --record-dir data --camera-preview
 
 程序启动后处于 `WAITING`，此时机械臂不会跟随 GELLO：先把 GELLO 六轴摆到与 UR5e 当前关节角相差 **10°以内**，点击 MuJoCo 窗口，然后按 **Space** 接入。`--target real` 无 MuJoCo 窗口时，在控制终端按 **Enter** 接入。接入后约 2 秒平滑过渡到跟随。
 
-带 `--record-dir` 时，程序启动只会打开两路相机和可选预览，**不会**创建 `data/session_*`，也不会写入图片或机器人状态。仅当 Space/Enter 接入请求通过对齐检查后，才会创建 session 并开始保存；若未接入、对齐被拒绝或录制初始化失败，不会留下空会话目录。终端会打印实际创建的 session 路径。
+`--record-dir` 必须同时给出 `--task`。任务名只允许小写英文、数字和下划线，且必须以英文开头，例如 `pick_banana`。带录制参数启动时，程序只会打开两路相机和可选预览，**不会**创建 `data/pick_banana/session_*`，也不会写入图片或机器人状态。仅当 Space/Enter 接入请求通过对齐检查后，才会创建 session 并开始保存；若未接入、对齐被拒绝或录制初始化失败，不会留下空会话目录。任务名会写入 `session.json`，终端会打印实际创建的 session 路径。
 
 - `G`：切换夹爪开/关。
 - `Esc`：立即脱离遥操；`Q` / `Esc` 可关闭相机预览。
@@ -64,11 +67,11 @@ python teleop/gello_teleop.py --target mirror --record-dir data --camera-preview
 
 ## 4. 录制后检查与转换
 
-成功接入并退出后，最新会话位于 `data/session_*/`。先检查 `summary.json` 内的 dropped 计数；确认可接受后转换：
+成功接入并退出后，最新会话位于 `data/pick_banana/session_*/`。先检查 `summary.json` 内的 dropped 计数；确认可接受后转换：
 
 ```bash
-python data_collection/convert_to_lerobot.py data/session_YYYYmmdd_HHMMSS \
-  --repo-id local/gello_ur5e --root datasets/gello_ur5e --task "pick object"
+python data_collection/convert_to_lerobot.py data/pick_banana/session_YYYYmmdd_HHMMSS \
+  --repo-id local/gello_ur5e --root datasets/gello_ur5e --task pick_banana
 ```
 
 相机和机器人空间关系的标定不在每次采集前执行；相机、夹具或安装位置变化后，按 [双相机标定命令和结果说明](../calibration/README.md) 重新完成即可。更完整的安全规则与故障诊断见 [操作指南](OPERATION.md) 和 [真机交接](HANDOVER_REAL_HARDWARE.md)。

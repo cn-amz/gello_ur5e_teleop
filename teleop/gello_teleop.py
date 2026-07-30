@@ -40,6 +40,8 @@ teleop/real/safety.py:SafetyFilter — there is no unfiltered path.
 import argparse
 import sys
 import os
+from pathlib import Path
+import re
 import threading
 import time
 
@@ -99,6 +101,24 @@ SMOOTH_ALPHA = 0.03   # low-latency: 3% prev weight (~0.5ms lag at 60Hz)
 ENGAGE_THRESHOLD = 0.30    # radians (~17°) — max deviation per joint
 ENGAGE_RAMP_TIME = 1.0     # seconds for smooth blend-in after engage
 ENGAGE_STATUS_INTERVAL = 0.5  # seconds between status prints
+
+_TASK_NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
+
+
+def validate_task_name(task):
+    """Return a safe task directory name, or reject ambiguous labels."""
+    if not isinstance(task, str) or not _TASK_NAME_RE.fullmatch(task):
+        raise ValueError("task must match [a-z][a-z0-9_]* (lowercase English, "
+                         "digits, and underscores only)")
+    return task
+
+
+def task_name_arg(task):
+    """argparse adapter for :func:`validate_task_name`."""
+    try:
+        return validate_task_name(task)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 # ── Gripper via J6 (motor 7) ──────────────────────────────────────
 # Linear mapping: J6 angle → gripper ctrl (0=open, 255=closed)
@@ -195,6 +215,7 @@ class GelloTeleop:
         self.state_sampler = None
         self._recording_prepared = False
         self._recording_output_root = None
+        self._recording_task = None
 
     # ── Real-data collection ─────────────────────────────────────
 
@@ -229,7 +250,8 @@ class GelloTeleop:
             raise ValueError("--camera-preview requires --target real or mirror")
         self._start_camera_streams(external_camera, preview=True)
 
-    def prepare_recording(self, output_root, external_camera=None, preview=False):
+    def prepare_recording(self, output_root, task, external_camera=None,
+                          preview=False):
         """Open cameras for recording, without creating a session yet.
 
         The operator still has to align GELLO and explicitly engage teleop.
@@ -240,7 +262,8 @@ class GelloTeleop:
             raise ValueError("--record-dir requires --target real or mirror")
         if self._recording_prepared or self.recorder is not None:
             raise RuntimeError("recording is already prepared or active")
-        self._recording_output_root = output_root
+        self._recording_task = validate_task_name(task)
+        self._recording_output_root = str(Path(output_root) / self._recording_task)
         try:
             self._start_camera_streams(external_camera, preview=preview)
         except Exception:
@@ -268,6 +291,7 @@ class GelloTeleop:
             "control_frequency_hz": self.real_config.CONTROL_FREQUENCY,
             "joint_convention": "sim convention used by gello_teleop / RTDE wrapper",
             "gripper_present": gripper is not None,
+            "task": self._recording_task,
         }
         self.recorder = SessionRecorder(self._recording_output_root,
                                         target=self.backend.name)
@@ -304,6 +328,7 @@ class GelloTeleop:
     def stop_recording(self):
         self._recording_prepared = False
         self._recording_output_root = None
+        self._recording_task = None
         if getattr(self, "camera_preview", None) is not None:
             self.camera_preview.stop()
             self.camera_preview = None
@@ -907,6 +932,10 @@ def parse_args(argv=None):
         help="Record raw D435i RGB-D, GELLO, UR5e and gripper feedback into "
              "this directory (real/mirror only).")
     parser.add_argument(
+        "--task", type=task_name_arg, default=None,
+        help="Required with --record-dir; lowercase English task name using "
+             "letters, digits, and underscores (for example pick_banana).")
+    parser.add_argument(
         "--external-camera", default=None,
         help="Stable V4L2 path for the fixed external RGB camera. Defaults "
              "to the surveyed LRCP P1080P by-id path when recording.")
@@ -919,6 +948,10 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+
+    if args.record_dir and args.task is None:
+        print("[Record] --task is required with --record-dir")
+        return 2
 
     teleop = GelloTeleop(
         target=args.target,
@@ -958,7 +991,8 @@ def main(argv=None):
                 except ImportError:
                     DEFAULT_EXTERNAL_CAMERA = None
                 args.external_camera = DEFAULT_EXTERNAL_CAMERA
-            teleop.prepare_recording(args.record_dir, args.external_camera,
+            teleop.prepare_recording(args.record_dir, args.task,
+                                     args.external_camera,
                                      preview=args.camera_preview)
         except Exception as exc:
             print(f"\n[Record] Cannot prepare data capture: {exc}")

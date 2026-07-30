@@ -95,8 +95,11 @@ python teleop/gello_teleop.py --target mirror
 # L3 + 双相机预览：腕部 D435i + 外置 RGB 在一个独立 OpenCV 窗口显示
 python teleop/gello_teleop.py --target mirror --camera-preview
 
-# L3 + 双相机 + 录制：采集 RGB-D + 状态数据到 data/session_*/
-python teleop/gello_teleop.py --target mirror --record-dir data --camera-preview
+# L3 + 双相机 + 录制：采集 RGB-D + 状态数据到 data/<task>/session_*/
+python teleop/gello_teleop.py --target mirror \
+    --record-dir data \
+    --camera-preview \
+    --task pick_banana
 
 # 如果外置相机路径不是默认的 by-id 设备，显式指定：
 python teleop/gello_teleop.py --target mirror --camera-preview \
@@ -124,9 +127,10 @@ servoJ 的目标**，MuJoCo 手臂和物理手臂不一致就说明真出了问�
 4. 2 秒余弦斜坡从实测位姿过渡到 GELLO 位姿，然后进入全跟踪。
 5. **ESC**（无窗口模式敲 `x` + Enter）随时脱离，手臂停住，可以重新摆 GELLO。
 
-使用 `--record-dir` 时，相机和可选预览会在 WAITING 阶段就绪，但不会创建
-`data/session_*` 或写入数据。只有第 3 步成功接入后才会创建 session 并开始记录；
-未接入、对齐被拒绝或录制初始化失败均不会留下空会话。`Ctrl+C` 结束当前示范并写入
+使用 `--record-dir` 时必须给出 `--task`；任务名只允许小写英文、数字和下划线，且必须
+以英文开头，例如 `pick_banana`。相机和可选预览会在 WAITING 阶段就绪，但不会创建
+`data/pick_banana/session_*` 或写入数据。只有第 3 步成功接入后才会创建 session 并开始
+记录；未接入、对齐被拒绝或录制初始化失败均不会留下空会话。`Ctrl+C` 结束当前示范并写入
 `summary.json`。
 
 以下情况会自动脱离并停车，终端会说明原因：
