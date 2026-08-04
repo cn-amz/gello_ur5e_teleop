@@ -4,11 +4,15 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import queue as stdlib_queue
+import threading
 import time
 import traceback
 
 from .autonomy_types import InferenceRequest, InferenceResult
-from .environment import cuda_child_environment
+from .environment import cuda_child_environment, temporary_environment
+
+
+_CHILD_LAUNCH_LOCK = threading.Lock()
 
 
 def replace_latest(mailbox, value):
@@ -52,9 +56,8 @@ def create_latest_mailboxes(context=None):
     )
 
 
-def _worker_main(requests, results, status, stop_event, models_dir, environment):
+def _worker_main(requests, results, status, stop_event, models_dir):
     try:
-        os.environ.update(environment)
         from .runtime import SmolVLARuntime
 
         runtime = SmolVLARuntime(models_dir, provider="cuda", verbose=False)
@@ -161,12 +164,16 @@ def start_inference_worker(models_dir: Path):
             status,
             stop_event,
             str(Path(models_dir)),
-            cuda_child_environment(os.environ),
         ),
         daemon=True,
         name="smolvla-inference",
     )
-    process.start()
+    # The dynamic linker reads LD_LIBRARY_PATH while the spawned interpreter
+    # starts.  Setting it inside _worker_main is too late for ORT's CUDA
+    # provider, so pass it through the process environment at launch time.
+    with _CHILD_LAUNCH_LOCK:
+        with temporary_environment(cuda_child_environment(os.environ)):
+            process.start()
     return InferenceWorkerHandle(
         context, manager, process, requests, results, status, stop_event
     )

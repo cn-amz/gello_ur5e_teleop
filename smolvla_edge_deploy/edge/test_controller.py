@@ -31,12 +31,14 @@ class FakeClock:
 
 
 class FakeBackend:
-    def __init__(self):
+    def __init__(self, step_ok=True, step_message="ok"):
         self.steps = []
         self.holds = []
         self.disengaged = False
         self.closed = False
         self.gripper_writes = 0
+        self.step_ok = step_ok
+        self.step_message = step_message
 
     def connect(self):
         return True
@@ -52,7 +54,7 @@ class FakeBackend:
 
     def step(self, joints, gripper_ctrl):
         self.steps.append(("would_send", np.asarray(joints).copy(), gripper_ctrl))
-        return True, "ok"
+        return self.step_ok, self.step_message
 
     def hold(self, q, gripper_ctrl):
         self.holds.append((np.asarray(q).copy(), float(gripper_ctrl)))
@@ -107,6 +109,15 @@ class MemoryAudit:
 def valid_result():
     return InferenceResult(
         chunk=np.zeros((50, 7), dtype=np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+    )
+
+
+def result_with_chunk(chunk):
+    return InferenceResult(
+        chunk=np.asarray(chunk, dtype=np.float32),
         observed_ns=0,
         started_ns=1,
         finished_ns=1,
@@ -171,6 +182,82 @@ def test_hold_preserves_last_commanded_gripper(tmp_path):
     assert backend.holds[-1][1] == 255.0
 
 
+def test_stale_inference_result_stops_before_dispatch(tmp_path):
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _: None,
+        max_sensor_to_result_ns=1,
+    )
+    assert controller.run(max_ticks=1) == "inference_timeout"
+    assert backend.steps == []
+    assert backend.disengaged is True
+
+
+def test_invalid_chunk_and_backend_rejection_fail_closed(tmp_path):
+    invalid_backend = FakeBackend()
+    invalid = AutonomyController(
+        backend=invalid_backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(result_with_chunk(np.full((50, 7), np.nan))),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _: None,
+    )
+    assert invalid.run(max_ticks=1).startswith("invalid_action_chunk:")
+    assert invalid_backend.steps == []
+    rejected_backend = FakeBackend(step_ok=False, step_message="filter veto")
+    rejected = AutonomyController(
+        backend=rejected_backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _: None,
+    )
+    assert rejected.run(max_ticks=1) == "backend_rejected: filter veto"
+    assert rejected_backend.disengaged is True
+
+
+def test_manual_stop_and_runtime_limit_are_audited(tmp_path):
+    manual_backend = FakeBackend()
+    manual = AutonomyController(
+        backend=manual_backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _: None,
+        stop_requested=lambda: True,
+    )
+    assert manual.run() == "operator_stop"
+    assert manual_backend.disengaged is True
+    timeout = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _: None,
+        max_runtime_ns=1,
+    )
+    assert timeout.run() == "runtime_timeout"
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -179,4 +266,7 @@ if __name__ == "__main__":
         test_dry_run_records_would_send_without_gripper_write(path)
         test_sensor_expiry_disengages_without_dispatch(path)
         test_hold_preserves_last_commanded_gripper(path)
+        test_stale_inference_result_stops_before_dispatch(path)
+        test_invalid_chunk_and_backend_rejection_fail_closed(path)
+        test_manual_stop_and_runtime_limit_are_audited(path)
     print("PASS autonomous controller")

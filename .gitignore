@@ -6,3 +6,4 @@ __pycache__/
 *~
 .DS_Store
 .worktrees/
+smolvla_edge_deploy/onnx/

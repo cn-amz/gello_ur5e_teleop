@@ -1,5 +1,6 @@
 """CUDA dynamic-library setup for isolated inference child processes."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sys
@@ -28,3 +29,24 @@ def cuda_child_environment(
         directories.append(inherited)
     result["LD_LIBRARY_PATH"] = ":".join(directories)
     return result
+
+
+@contextmanager
+def temporary_environment(values: Mapping[str, str]):
+    """Temporarily install environment values while a child is spawned.
+
+    On Linux, ``LD_LIBRARY_PATH`` is read by the dynamic linker while the
+    interpreter starts.  Updating it in a Python child function is too late
+    for a later CUDA provider ``dlopen``; callers use this around
+    ``Process.start()`` and the parent environment is restored afterwards.
+    """
+    previous = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value

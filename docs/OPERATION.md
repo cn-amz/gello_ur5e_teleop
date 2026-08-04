@@ -161,6 +161,68 @@ servoJ 的目标**，MuJoCo 手臂和物理手臂不一致就说明真出了问�
 
 ---
 
+## SmolVLA 固定任务自主执行
+
+`smolvla_edge_deploy/onnx/` 是本地模型部署目录（ONNX、归一化参数和配置），**不纳入
+Git 提交**。代码入口只接收该目录的路径。当前任务严格固定为“香蕉 → 白纸”；执行前不要
+改变香蕉、白纸、腕部相机或外置相机的位置。
+
+模型观测通道已经固定，不能交换：`cam1` 是腕部 D435i RGB，`cam2` 是固定外置 RGB。
+模型动作是 50×7 的**关节目标**（6 个弧度关节 + 夹爪闭合度），不经过 IK。每一个实际
+关节目标仍会先经过 `RealBackend.step()` 和 `SafetyFilter`，不会有直接 `servoJ` 的路径。
+
+先运行离线门禁和只读硬件检查：
+
+```bash
+conda activate smolvla_ur5e
+cd /home/kaly-guo/CodeSpcae/gello_teleop
+
+python teleop/real/run_tests.py
+python -m teleop.real.check_hardware
+```
+
+然后执行 **60 秒真机传感器 dry-run**。它会打开双相机、连接 RTDE dashboard/receive 并运行
+RTX 4060 推理，但不会创建 RTDE 控制接口，不会发送机械臂或夹爪命令：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models smolvla_edge_deploy/onnx
+```
+
+程序启动时，子进程会强制选择 `CUDAExecutionProvider`，并运行 ONNX 参考自测；没有 GPU、
+CUDA/cuDNN 加载失败或自测误差超限都会在连接机器人之前退出。每一份运行记录写到
+`autonomy_runs/run_*/events.jsonl`，dry-run 中的每个计划下发都标为
+`"would_send": true`。
+
+只有在一次完整 dry-run 没有 `sensor_not_ready`、`inference_timeout` 或
+`backend_rejected` 后，确认以下事项才允许执行：
+
+1. 香蕉和白纸都处于训练时的固定布局；腕部 D435i 与外置相机的位置均未变化。
+2. 示教器为 Normal / Remote Control，急停可立即触及。
+3. 夹爪已完成独立自检，且需要由策略控制夹爪。
+
+实际执行必须显式给出两项开关；`--confirm-fixed-task` 是对上述固定布局的人工确认：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models smolvla_edge_deploy/onnx \
+  --execute --confirm-fixed-task
+```
+
+默认和执行模式都会在以下任一情况立即停止并调用 `disengage()`：相机帧超过 100 ms、两相机
+时间差超过 50 ms、推理结果超过 300 ms、动作块无效/过期、RTDE 安全过滤拒绝、`Ctrl+C`，或
+运行达到 60 秒。`Ctrl+C` 是人工立即停止；任务成功也应在 60 秒内人工停止，而不是让机器人
+继续循环。
+
+结束后先检查审计日志，再决定是否再次执行：
+
+```bash
+rg -n 'sensor_not_ready|inference_timeout|backend_rejected|would_send' \
+  autonomy_runs/*/events.jsonl
+```
+
+---
+
 ## Keyboard Controls
 
 ### PickPlaceController
