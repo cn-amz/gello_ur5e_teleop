@@ -177,10 +177,10 @@ class GelloTeleop:
 
         # A scratch MjData for kinematics queries, so the TCP floor check
         # never disturbs the simulation being rendered.
-        self._fk_data = mujoco.MjData(self.model)
-        base_id = self.model.body("base").id
-        self._base_id = base_id
-        self._tcp_site_id = self.model.site("gripper_pinch").id
+        from teleop.real.fk import MujocoTcpHeightChecker
+        self._tcp_height_checker = MujocoTcpHeightChecker(
+            self.model, self.joint_qpos_ids
+        )
 
         # Backend — created after the model exists, because real/mirror
         # borrow this model's forward kinematics for the TCP floor check.
@@ -363,12 +363,6 @@ class GelloTeleop:
         getActualTCPPose() reports, so the threshold means the same thing
         in sim and on hardware.
         """
-        self._fk_data.qpos[self.joint_qpos_ids] = q
-        mujoco.mj_kinematics(self.model, self._fk_data)
-
-        tcp_world = self._fk_data.site_xpos[self._tcp_site_id]
-        base_pos = self._fk_data.xpos[self._base_id]
-        base_rot = self._fk_data.xmat[self._base_id].reshape(3, 3)
         # The full transform, not a subtraction: the scene's base body carries
         # a 180° turn about world Z (menagerie's `base` is the URDF `base`
         # frame, while RTDE reports in `base_link`).
@@ -378,7 +372,7 @@ class GelloTeleop:
         # Do not "simplify" it to a subtraction: base_pos still matters, and
         # any future caller wanting x or y needs the rotation to be right.
         # See check_hardware.py check [4] for the x/y version.
-        return float((base_rot.T @ (tcp_world - base_pos))[2])
+        return self._tcp_height_checker(q)
 
     def attach_viewer(self, viewer):
         """Give the sim backend the viewer once launch_passive has it."""
