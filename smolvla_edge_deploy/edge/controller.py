@@ -98,6 +98,8 @@ class AutonomyController:
                     )
                 ):
                     break
+            if self.stop_requested():
+                raise StopRun("operator_stop")
             self.backend.connect()
             connected = True
             self.state = RunState.WAITING

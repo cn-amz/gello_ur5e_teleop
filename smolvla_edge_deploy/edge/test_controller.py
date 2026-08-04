@@ -170,6 +170,18 @@ class InterruptedStartupWorker(FakeWorker):
         raise RuntimeError("inference worker startup failed: KeyboardInterrupt")
 
 
+class ReadyAtInterruptWorker(FakeWorker):
+    """Model Ctrl+C arriving in the same instant the child becomes ready."""
+
+    def __init__(self):
+        super().__init__()
+        self.interrupted = False
+
+    def raise_if_failed(self, timeout_s):
+        self.interrupted = True
+        return True
+
+
 class MemoryAudit:
     def __init__(self):
         self.events = []
@@ -268,6 +280,24 @@ def test_operator_stop_beats_worker_startup_interrupt(tmp_path):
         event["event"] == "stop" and event["reason"] == "operator_stop"
         for event in events
     )
+
+
+def test_operator_stop_before_ready_never_connects_rtde(tmp_path):
+    """A ready/status race cannot open RTDE after Ctrl+C was requested."""
+    backend = FakeBackend()
+    worker = ReadyAtInterruptWorker()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "operator_stop_ready_race",
+        stop_requested=lambda: worker.interrupted,
+    )
+    assert controller.run() == "operator_stop"
+    assert backend.connect_calls == 0
+    assert worker.closed is True
 
 
 def test_sensor_expiry_disengages_without_dispatch(tmp_path):
@@ -661,6 +691,7 @@ if __name__ == "__main__":
         test_dry_run_records_would_send_without_gripper_write(path)
         test_controller_waits_for_worker_ready_before_connecting(path)
         test_operator_stop_beats_worker_startup_interrupt(path)
+        test_operator_stop_before_ready_never_connects_rtde(path)
         test_sensor_expiry_disengages_without_dispatch(path)
         test_waits_for_a_fresh_camera_pair_before_arming(path)
         test_startup_sensor_wait_times_out_without_arming(path)
