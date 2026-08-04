@@ -14,6 +14,10 @@ conda activate smolvla_ur5e
 cd /home/kaly-guo/CodeSpcae/gello_teleop
 
 export SMOLVLA_MODELS=/home/kaly-guo/CodeSpcae/gello_teleop/smolvla_edge_deploy/onnx
+# CUDA 13 / cuDNN 9 are installed by pip inside this Conda environment.
+# The standalone runtime self-test needs them in the dynamic-linker path.
+export SMOLVLA_GPU_LIBS="$CONDA_PREFIX/lib/python3.12/site-packages/nvidia"
+export LD_LIBRARY_PATH="$SMOLVLA_GPU_LIBS/cu13/lib:$SMOLVLA_GPU_LIBS/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 test -f "$SMOLVLA_MODELS/deploy_config.json"
 ```
 
