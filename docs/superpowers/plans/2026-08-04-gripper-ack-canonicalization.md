@@ -4,7 +4,7 @@
 
 **Goal:** Make gripper policy feedback and audit use the Modbus-acknowledged effective control value, while fail-closing every invalid gripper input.
 
-**Architecture:** `RealBackend` returns the effective confirmed control value alongside its one-shot `gripper_applied` flag. `AutonomyController` retains the raw policy request for audit but updates policy closedness from that confirmed value. The scalar validator treats all conversion failures as blocked input.
+**Architecture:** `RealBackend` returns the effective confirmed control value alongside its one-shot `gripper_applied` flag. `AutonomyController` retains the raw policy request for audit but updates policy closedness only from a finite confirmed value; field-less legacy two-tuples are unconfirmed. The scalar validator treats all conversion failures as blocked input.
 
 **Tech Stack:** Python 3.12, NumPy, RTDE fake backends, DH AG-100 offline fake writer tests.
 
@@ -14,7 +14,7 @@
 - A real TCP floor veto alone may yield `close_only`, and may only close the gripper.
 - Preserve arm hold and asynchronous DH writer behavior; Modbus acknowledgement is not finger-travel completion.
 - Invalid scalar conversion, non-scalars, NaN, and infinities return `gripper_permission="blocked"` without gripper writes.
-- Policy state changes only after a confirmed write, using the effective confirmed control value.
+- Policy state changes only after a finite confirmed write, using the effective confirmed control value; field-less legacy outcomes never advance it.
 - Run no hardware command and never invoke `edge.autonomy --execute`.
 
 ---
@@ -60,6 +60,8 @@ for path_name, fk in (("normal", lambda q: 0.35),
 
 In `smolvla_edge_deploy/edge/test_controller.py`, add a normal-path real-backend dispatch test that queues `255.0`, sets fake acknowledgement to `255.0`, then dispatches `254.5 / 255.0`. Assert that the event records raw `gripper_ctrl == 254.5`, `gripper_applied_ctrl == 255.0`, and reader closedness exactly `1.0`.
 
+Also add two regressions discovered during review: a field-less successful legacy backend outcome must leave policy gripper state unchanged, and `SimBackend.step()`/`hold()` must not write or report applied for NaN, infinity, vectors, or ragged nested gripper inputs.
+
 - [ ] **Step 3: Verify RED**
 
 Run:
@@ -69,7 +71,7 @@ Run:
 /home/kaly-guo/anaconda3/envs/smolvla_ur5e/bin/python smolvla_edge_deploy/edge/test_controller.py
 ```
 
-Expected: missing `gripper_applied_ctrl`, raw deadband feedback, and a ragged-input `ValueError`.
+Expected: missing `gripper_applied_ctrl`, raw deadband feedback, a ragged-input `ValueError`, legacy state advancement without confirmation, and simulated invalid-input writes.
 
 - [ ] **Step 4: Implement the minimal propagation and validation**
 
@@ -92,7 +94,7 @@ return float(np.clip(ctrl, 0.0, 255.0))
 
 Change `_apply_gripper()` and `_apply_gripper_close_only()` to return `None` until the active deadband-coalesced target is acknowledged, then return that exact target once. In `step()`, derive `gripper_applied` from that optional value and place it in `BackendStepResult`.
 
-In `_dispatch()`, add `gripper_applied_ctrl` to the audit. When applied, update `RobotStateReader` from that confirmed value; preserve raw-control fallback for legacy backends without the field.
+In `_dispatch()`, add `gripper_applied_ctrl` to the audit. When applied, update `RobotStateReader` only from a finite confirmed value; field-less legacy backends are audited as unconfirmed and never advance the reader. Reuse the same scalar validator in `SimBackend.step()` and `SimBackend.hold()` so invalid inputs neither write an actuator nor report an applied value.
 
 - [ ] **Step 5: Verify GREEN and regressions**
 
@@ -142,4 +144,3 @@ Then commit:
 git add docs/superpowers/specs/2026-08-04-gripper-ack-canonicalization-design.md docs/EXPERIMENTS/2026-08-04-smolvla-autonomy-dry-run.md
 git commit -m "docs: record gripper acknowledgement semantics"
 ```
-
