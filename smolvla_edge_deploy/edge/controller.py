@@ -43,6 +43,7 @@ class AutonomyController:
         control_dt_ns=20_000_000,
         max_sensor_to_result_ns=300_000_000,
         max_runtime_ns=60_000_000_000,
+        startup_sensor_timeout_ns=2_000_000_000,
         stop_requested=lambda: False,
     ):
         self.backend = backend
@@ -56,6 +57,7 @@ class AutonomyController:
         self.control_dt_ns = int(control_dt_ns)
         self.max_sensor_to_result_ns = int(max_sensor_to_result_ns)
         self.max_runtime_ns = int(max_runtime_ns)
+        self.startup_sensor_timeout_ns = int(startup_sensor_timeout_ns)
         self.stop_requested = stop_requested
         self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
         self.state = RunState.INIT
@@ -68,6 +70,7 @@ class AutonomyController:
         reason = "unknown"
         start_ns = None
         pending_since_ns = None
+        startup_sensor_wait_started_ns = None
         tick = 0
         next_deadline_ns = None
         try:
@@ -91,7 +94,22 @@ class AutonomyController:
                 state = np.asarray(self.state_reader(), dtype=np.float32)
                 if state.shape != (7,) or not np.all(np.isfinite(state)):
                     raise StopRun("invalid_state")
-                observation = self.frames.snapshot(state, now_ns)
+                try:
+                    observation = self.frames.snapshot(state, now_ns)
+                except SensorNotReady as exc:
+                    # RTDE receive setup can block Python camera callbacks
+                    # briefly.  Before arming, wait only for a *new* valid
+                    # pair; no engage/start_loop/step call is permitted here.
+                    if self.state is not RunState.WAITING:
+                        raise
+                    if startup_sensor_wait_started_ns is None:
+                        startup_sensor_wait_started_ns = now_ns
+                        self._write(audit, "sensor_wait", detail=str(exc))
+                    if (now_ns - startup_sensor_wait_started_ns
+                            >= self.startup_sensor_timeout_ns):
+                        raise StopRun("sensor_startup_timeout")
+                    self.sleep(self.control_dt_ns / 1_000_000_000)
+                    continue
                 if self.state is RunState.WAITING:
                     self.backend.engage(state[:6])
                     if self.mode is RunMode.EXECUTING:

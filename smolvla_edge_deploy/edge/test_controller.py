@@ -96,6 +96,34 @@ class ExpiredFrames:
         raise SensorNotReady("camera age exceeds limit")
 
 
+class FailsAfterArmingFrames:
+    """Supply one valid pair, then simulate a live-camera dropout."""
+
+    def __init__(self):
+        self.attempts = 0
+        self._ready = ReadyFrames()
+
+    def snapshot(self, state, now_ns):
+        self.attempts += 1
+        if self.attempts == 1:
+            return self._ready.snapshot(state, now_ns)
+        raise SensorNotReady("camera age exceeds limit")
+
+
+class RecoveringFrames:
+    """Model frames paused by RTDE setup, then fresh again on the next tick."""
+
+    def __init__(self):
+        self.attempts = 0
+        self._ready = ReadyFrames()
+
+    def snapshot(self, state, now_ns):
+        self.attempts += 1
+        if self.attempts == 1:
+            raise SensorNotReady("camera age 1290000000 ns exceeds limit")
+        return self._ready.snapshot(state, now_ns)
+
+
 class FakeWorker:
     def __init__(self, result=None):
         self.result = result
@@ -172,7 +200,7 @@ def test_sensor_expiry_disengages_without_dispatch(tmp_path):
     backend = FakeBackend()
     controller = AutonomyController(
         backend=backend,
-        frames=ExpiredFrames(),
+        frames=FailsAfterArmingFrames(),
         worker=FakeWorker(),
         state_reader=lambda: np.zeros(7, np.float32),
         mode=RunMode.DRY_RUN,
@@ -180,9 +208,49 @@ def test_sensor_expiry_disengages_without_dispatch(tmp_path):
         monotonic_ns=FakeClock(),
         sleep=lambda _: None,
     )
-    assert controller.run(max_ticks=1) == "sensor_not_ready"
+    assert controller.run(max_ticks=2) == "sensor_not_ready"
     assert backend.steps == []
     assert backend.disengaged is True
+
+
+def test_waits_for_a_fresh_camera_pair_before_arming(tmp_path):
+    """A transient post-RTDE stale pair must not abort a safe startup."""
+    backend = FakeBackend()
+    frames = RecoveringFrames()
+    controller = AutonomyController(
+        backend=backend,
+        frames=frames,
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _seconds: None,
+    )
+    assert controller.run(max_ticks=1) == "tick_limit"
+    assert frames.attempts == 2
+    assert hasattr(backend, "engaged_q")
+    assert len(backend.steps) == 1
+
+
+def test_startup_sensor_wait_times_out_without_arming(tmp_path):
+    """A permanently stale stream must fail closed before control is armed."""
+    clock = ManualClock()
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ExpiredFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+        startup_sensor_timeout_ns=40_000_000,
+    )
+    assert controller.run() == "sensor_startup_timeout"
+    assert not hasattr(backend, "engaged_q")
+    assert backend.steps == []
 
 
 def test_hold_is_watchdog_only_and_never_reissues_gripper(tmp_path):
@@ -487,6 +555,8 @@ if __name__ == "__main__":
         path = Path(root)
         test_dry_run_records_would_send_without_gripper_write(path)
         test_sensor_expiry_disengages_without_dispatch(path)
+        test_waits_for_a_fresh_camera_pair_before_arming(path)
+        test_startup_sensor_wait_times_out_without_arming(path)
         test_hold_is_watchdog_only_and_never_reissues_gripper(path)
         test_safety_hold_does_not_falsify_policy_gripper_state(path)
         test_stale_inference_result_stops_before_dispatch(path)
