@@ -148,7 +148,14 @@ class SimBackend(TeleopBackend):
         if gripper_ctrl is not None:
             self.sim.data.ctrl[self.sim.gripper_actuator_id] = float(gripper_ctrl)
         self.sim.physics_step()
-        return BackendStepResult(True, "ok", gripper_ctrl is not None)
+        return BackendStepResult(
+            True,
+            "ok",
+            gripper_ctrl is not None,
+            gripper_applied_ctrl=(
+                float(gripper_ctrl) if gripper_ctrl is not None else None
+            ),
+        )
 
     def hold(self, q, gripper_ctrl=None):
         # MuJoCo position actuators default to ctrl=0, so the home pose has

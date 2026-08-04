@@ -30,7 +30,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 
 import numpy as np
 
-from teleop.real.backends import BackendStepResult, MirrorBackend, RealBackend
+from teleop.real.backends import (
+    BackendStepResult, MirrorBackend, RealBackend, SimBackend,
+)
 from teleop.real import config as rc
 
 START = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
@@ -63,6 +65,21 @@ def new(fk=lambda q: 0.35):
     b = RealBackend(dry_run=True, use_gripper=False, fk_check=fk)
     b.robot = FakeRobot(); b.start_loop(); b.engage(START)
     return b
+
+print("[0] simulated gripper writes immediately confirm their control")
+class FakeSim:
+    def __init__(self):
+        self.data = type("Data", (), {"ctrl": np.zeros(7)})()
+        self.actuator_ids = list(range(6))
+        self.gripper_actuator_id = 6
+    def physics_step(self): pass
+
+sim = SimBackend(FakeSim())
+simulated_gripper = sim.step(START, 127.5)
+check("simulated gripper write is reported applied",
+      simulated_gripper.gripper_applied is True)
+check("simulated gripper write reports its control",
+      simulated_gripper.gripper_applied_ctrl == 127.5)
 
 print("[1] engaging with a large mismatch refuses to move the arm")
 b = new()

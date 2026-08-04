@@ -231,6 +231,18 @@ class AutonomyController:
         gripper_applied_ctrl = getattr(outcome, "gripper_applied_ctrl", None)
         if gripper_applied and not hasattr(outcome, "gripper_applied_ctrl"):
             gripper_applied_ctrl = gripper_ctrl
+        if gripper_applied_ctrl is not None:
+            try:
+                confirmed_ctrl = np.asarray(gripper_applied_ctrl)
+                if confirmed_ctrl.ndim != 0:
+                    raise ValueError("gripper confirmation must be scalar")
+                gripper_applied_ctrl = float(confirmed_ctrl)
+            except Exception:
+                gripper_applied_ctrl = None
+            if (gripper_applied_ctrl is None or
+                    not np.isfinite(gripper_applied_ctrl)):
+                gripper_applied = False
+                gripper_applied_ctrl = None
         self._write(
             audit,
             "dispatch",
