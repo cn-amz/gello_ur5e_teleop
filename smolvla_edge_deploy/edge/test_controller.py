@@ -33,7 +33,7 @@ class FakeClock:
 class FakeBackend:
     def __init__(self):
         self.steps = []
-        self.holds = 0
+        self.holds = []
         self.disengaged = False
         self.closed = False
         self.gripper_writes = 0
@@ -55,7 +55,7 @@ class FakeBackend:
         return True, "ok"
 
     def hold(self, q, gripper_ctrl):
-        self.holds += 1
+        self.holds.append((np.asarray(q).copy(), float(gripper_ctrl)))
 
     def disengage(self):
         self.disengaged = True
@@ -94,6 +94,14 @@ class FakeWorker:
 
     def close(self):
         self.closed = True
+
+
+class MemoryAudit:
+    def __init__(self):
+        self.events = []
+
+    def write(self, event):
+        self.events.append(dict(event))
 
 
 def valid_result():
@@ -147,6 +155,22 @@ def test_sensor_expiry_disengages_without_dispatch(tmp_path):
     assert backend.disengaged is True
 
 
+def test_hold_preserves_last_commanded_gripper(tmp_path):
+    """A policy close must not be undone while waiting for the next chunk."""
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.EXECUTING,
+        audit_root=tmp_path,
+    )
+    controller._dispatch(MemoryAudit(), np.array([0, 0, 0, 0, 0, 0, 1], np.float32))
+    controller._hold(MemoryAudit(), np.zeros(7, np.float32))
+    assert backend.holds[-1][1] == 255.0
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -154,4 +178,5 @@ if __name__ == "__main__":
         path = Path(root)
         test_dry_run_records_would_send_without_gripper_write(path)
         test_sensor_expiry_disengages_without_dispatch(path)
+        test_hold_preserves_last_commanded_gripper(path)
     print("PASS autonomous controller")

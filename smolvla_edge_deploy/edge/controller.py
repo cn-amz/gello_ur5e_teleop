@@ -59,6 +59,7 @@ class AutonomyController:
         self.stop_requested = stop_requested
         self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
         self.state = RunState.INIT
+        self._last_gripper_ctrl = None
 
     def run(self, max_ticks=None):
         """Run until a safety stop, user stop, timeout, or test tick limit."""
@@ -120,8 +121,7 @@ class AutonomyController:
                 if action is None:
                     if pending_since_ns is not None and now_ns - pending_since_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
-                    self.backend.hold(state[:6], 0.0)
-                    self._write(audit, "hold")
+                    self._hold(audit, state)
                 else:
                     self._dispatch(audit, action)
                 tick += 1
@@ -169,6 +169,18 @@ class AutonomyController:
         )
         if not ok:
             raise StopRun(f"backend_rejected: {message}")
+        self._last_gripper_ctrl = gripper_ctrl
+        update_gripper = getattr(self.state_reader, "set_gripper_closedness", None)
+        if callable(update_gripper):
+            update_gripper(gripper_ctrl / 255.0)
+
+    def _hold(self, audit, state):
+        """Keep RTDE alive without changing the last policy gripper command."""
+        gripper_ctrl = self._last_gripper_ctrl
+        if gripper_ctrl is None:
+            gripper_ctrl = float(np.clip(state[6], 0.0, 1.0) * 255.0)
+        self.backend.hold(state[:6], gripper_ctrl)
+        self._write(audit, "hold", gripper_ctrl=gripper_ctrl)
 
     def _write(self, audit, event, **payload):
         audit.write(
