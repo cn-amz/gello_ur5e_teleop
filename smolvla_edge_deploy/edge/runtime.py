@@ -76,6 +76,14 @@ class SmolVLARuntime:
         self.sess_g2 = self.ort.InferenceSession(str(self.models_dir / "g2_denoise.onnx"),
                                                  self.sess_opts, providers=p)
 
+    def require_provider(self, provider_name):
+        """Fail closed unless the requested provider was selected for G1."""
+        actual = self.sess_g1.get_providers()
+        if provider_name not in actual:
+            raise RuntimeError(
+                f"required provider {provider_name} was not selected; got {actual}"
+            )
+
     def _load_trt(self, engines_dir):
         import tensorrt as trt
         import ctypes
