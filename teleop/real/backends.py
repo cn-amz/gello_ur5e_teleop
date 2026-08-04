@@ -28,6 +28,19 @@ except ImportError:
     from safety import SafetyFilter
 
 
+def _validated_gripper_ctrl(gripper_ctrl):
+    try:
+        value = np.asarray(gripper_ctrl)
+        if value.ndim != 0:
+            return None
+        ctrl = float(value)
+    except Exception:
+        return None
+    if not np.isfinite(ctrl):
+        return None
+    return float(np.clip(ctrl, 0.0, 255.0))
+
+
 @dataclass(frozen=True)
 class BackendStepResult:
     """Outcome of one backend command, preserving gripper truth separately.
@@ -145,6 +158,12 @@ class SimBackend(TeleopBackend):
         if joint_target is not None:
             for i, t in enumerate(joint_target):
                 self.sim.data.ctrl[self.sim.actuator_ids[i]] = t
+        raw_gripper_ctrl = gripper_ctrl
+        gripper_ctrl = _validated_gripper_ctrl(gripper_ctrl)
+        gripper_permission = (
+            "blocked" if raw_gripper_ctrl is not None and gripper_ctrl is None
+            else "normal"
+        )
         if gripper_ctrl is not None:
             self.sim.data.ctrl[self.sim.gripper_actuator_id] = float(gripper_ctrl)
         self.sim.physics_step()
@@ -152,6 +171,7 @@ class SimBackend(TeleopBackend):
             True,
             "ok",
             gripper_ctrl is not None,
+            gripper_permission=gripper_permission,
             gripper_applied_ctrl=(
                 float(gripper_ctrl) if gripper_ctrl is not None else None
             ),
@@ -163,6 +183,7 @@ class SimBackend(TeleopBackend):
         # .agents/gello-teleop.md rule 4.
         for i, t in enumerate(q):
             self.sim.data.ctrl[self.sim.actuator_ids[i]] = t
+        gripper_ctrl = _validated_gripper_ctrl(gripper_ctrl)
         if gripper_ctrl is not None:
             self.sim.data.ctrl[self.sim.gripper_actuator_id] = float(gripper_ctrl)
         self.sim.physics_step()
@@ -344,16 +365,7 @@ class RealBackend(TeleopBackend):
 
     @staticmethod
     def _validated_gripper_ctrl(gripper_ctrl):
-        try:
-            value = np.asarray(gripper_ctrl)
-            if value.ndim != 0:
-                return None
-            ctrl = float(value)
-        except Exception:
-            return None
-        if not np.isfinite(ctrl):
-            return None
-        return float(np.clip(ctrl, 0.0, 255.0))
+        return _validated_gripper_ctrl(gripper_ctrl)
 
     def _apply_gripper(self, gripper_ctrl):
         if self.gripper is None:

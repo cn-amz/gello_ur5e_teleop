@@ -81,6 +81,30 @@ check("simulated gripper write is reported applied",
 check("simulated gripper write reports its control",
       simulated_gripper.gripper_applied_ctrl == 127.5)
 
+for input_name, gripper_input in (
+        ("NaN", np.nan),
+        ("infinity", np.inf),
+        ("vector", np.array([255.0])),
+        ("ragged", [[255.0], [255.0, 0.0]])):
+    step_sim = FakeSim()
+    try:
+        step_result = SimBackend(step_sim).step(START, gripper_input)
+        step_safe = (step_result.gripper_applied is False and
+                     step_result.gripper_applied_ctrl is None and
+                     step_result.gripper_permission == "blocked" and
+                     step_sim.data.ctrl[6] == 0.0)
+    except Exception:
+        step_safe = False
+    check(f"sim step blocks {input_name} gripper input", step_safe)
+
+    hold_sim = FakeSim()
+    try:
+        hold_result = SimBackend(hold_sim).hold(START, gripper_input)
+        hold_safe = hold_result is True and hold_sim.data.ctrl[6] == 0.0
+    except Exception:
+        hold_safe = False
+    check(f"sim hold blocks {input_name} gripper input", hold_safe)
+
 print("[1] engaging with a large mismatch refuses to move the arm")
 b = new()
 ok, msg = b.step(START + 1.0, 0.0)     # 57.3 deg off

@@ -219,19 +219,17 @@ class AutonomyController:
         gripper_ctrl = float(np.clip(action[6], 0.0, 1.0) * 255.0)
         outcome = self.backend.step(joints, gripper_ctrl)
         ok, message = outcome
-        # Existing third-party test backends may still return a two-tuple.
-        # Treat an unknown outcome conservatively: only an explicit normal
-        # success is allowed to advance policy gripper state.
-        gripper_applied = bool(
-            getattr(outcome, "gripper_applied", ok and message == "ok")
-        )
+        # A field-less legacy result may continue arm control, but has no
+        # gripper acknowledgement and therefore cannot advance policy state.
+        gripper_applied = bool(getattr(outcome, "gripper_applied", False))
         gripper_permission = getattr(
             outcome, "gripper_permission", "normal" if ok else "blocked"
         )
         gripper_applied_ctrl = getattr(outcome, "gripper_applied_ctrl", None)
-        if gripper_applied and not hasattr(outcome, "gripper_applied_ctrl"):
-            gripper_applied_ctrl = gripper_ctrl
-        if gripper_applied_ctrl is not None:
+        if not gripper_applied or gripper_applied_ctrl is None:
+            gripper_applied = False
+            gripper_applied_ctrl = None
+        else:
             try:
                 confirmed_ctrl = np.asarray(gripper_applied_ctrl)
                 if confirmed_ctrl.ndim != 0:

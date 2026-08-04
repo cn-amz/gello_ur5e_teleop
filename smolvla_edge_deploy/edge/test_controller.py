@@ -594,6 +594,40 @@ def test_dispatch_ignores_nonfinite_backend_gripper_confirmation(tmp_path):
     assert audit.events[-1]["gripper_applied_ctrl"] is None
 
 
+def test_dispatch_leaves_legacy_gripper_outcome_unconfirmed(tmp_path):
+    """A field-less legacy success cannot advance policy gripper state."""
+    class LegacyBackend(FakeBackend):
+        def step(self, joints, gripper_ctrl):
+            self.steps.append(("would_send", np.asarray(joints).copy(), gripper_ctrl))
+            return True, "ok"
+
+    class RecordingReader:
+        def __init__(self):
+            self.closedness = 0.0
+            self.updates = []
+
+        def set_gripper_closedness(self, value):
+            self.updates.append(value)
+            self.closedness = value
+
+    reader = RecordingReader()
+    controller = AutonomyController(
+        backend=LegacyBackend(),
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=reader,
+        mode=RunMode.EXECUTING,
+        audit_root=tmp_path,
+    )
+    audit = MemoryAudit()
+    controller._dispatch(audit, np.array([0, 0, 0, 0, 0, 0, 1], np.float64))
+
+    assert reader.updates == []
+    assert reader.closedness == 0.0
+    assert audit.events[-1]["gripper_applied"] is False
+    assert audit.events[-1]["gripper_applied_ctrl"] is None
+
+
 def test_stale_inference_result_stops_before_dispatch(tmp_path):
     backend = FakeBackend()
     controller = AutonomyController(
@@ -844,6 +878,7 @@ if __name__ == "__main__":
         test_floor_veto_audits_close_only_gripper_dispatches(path)
         test_dispatch_audits_confirmed_deadband_gripper_control(path)
         test_dispatch_ignores_nonfinite_backend_gripper_confirmation(path)
+        test_dispatch_leaves_legacy_gripper_outcome_unconfirmed(path)
         test_generic_safety_hold_audits_blocked_gripper_permission(path)
         test_stale_inference_result_stops_before_dispatch(path)
         test_invalid_chunk_and_backend_rejection_fail_closed(path)
