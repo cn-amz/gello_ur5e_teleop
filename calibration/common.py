@@ -77,6 +77,31 @@ def rtde_pose_to_transform(pose: Sequence[float]) -> np.ndarray:
     return transform
 
 
+def ur5e_flange_from_joint_angles(q_rad: Sequence[float]) -> np.ndarray:
+    """Return ``base_link_T_flange`` from the six measured UR5e joint angles.
+
+    This is the standard UR5e DH chain through the physical flange.  It is
+    intentionally independent of the pendant TCP: ``getActualTCPPose()``
+    includes the active tool offset and is therefore unsuitable as the moving
+    robot pose in a flange hand-eye calibration.
+    """
+    joints = _as_vector(q_rad, name="q_rad", length=6)
+    a = (0.0, -0.425, -0.3922, 0.0, 0.0, 0.0)
+    d = (0.1625, 0.0, 0.0, 0.1333, 0.0997, 0.0996)
+    alpha = (np.pi / 2.0, 0.0, 0.0, np.pi / 2.0, -np.pi / 2.0, 0.0)
+    transform = np.eye(4)
+    for theta, link_a, link_d, twist in zip(joints, a, d, alpha):
+        cosine, sine = np.cos(theta), np.sin(theta)
+        twist_cosine, twist_sine = np.cos(twist), np.sin(twist)
+        transform = transform @ np.array([
+            [cosine, -sine * twist_cosine, sine * twist_sine, link_a * cosine],
+            [sine, cosine * twist_cosine, -cosine * twist_sine, link_a * sine],
+            [0.0, twist_sine, twist_cosine, link_d],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    return transform
+
+
 def invert_transform(transform: Any) -> np.ndarray:
     """Return the rigid inverse of a homogeneous transform."""
     matrix = _as_transform(transform)
@@ -301,10 +326,16 @@ def _validate_sample_payload(sample_payload: Mapping[str, Any]) -> dict[str, Any
     if not isinstance(sample_payload, Mapping):
         raise ValueError("sample_payload must be a mapping")
     payload = _json_value(dict(sample_payload))
-    for name in ("q_rad", "tcp_pose"):
-        if name not in payload:
-            raise ValueError(f"sample_payload requires {name}")
-        payload[name] = _as_vector(payload[name], name=name, length=6).tolist()
+    if "q_rad" not in payload:
+        raise ValueError("sample_payload requires q_rad")
+    payload["q_rad"] = _as_vector(payload["q_rad"], name="q_rad", length=6).tolist()
+    # Old sessions may still carry the pendant TCP pose.  Preserve it for
+    # backwards-compatible reading, but never require or consume it in the
+    # flange-calibration path.
+    if "tcp_pose" in payload:
+        payload["tcp_pose"] = _as_vector(
+            payload["tcp_pose"], name="tcp_pose", length=6
+        ).tolist()
     if "qd_rad_s" in payload:
         payload["qd_rad_s"] = _as_vector(payload["qd_rad_s"], name="qd_rad_s", length=6).tolist()
     try:

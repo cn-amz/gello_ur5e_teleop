@@ -19,8 +19,8 @@ from calibration.common import (
     invert_transform,
     object_points,
     rotation_span_deg,
-    rtde_pose_to_transform,
     transform_distance,
+    ur5e_flange_from_joint_angles,
     validate_mode_camera,
     validate_checkerboard_metadata,
 )
@@ -37,7 +37,7 @@ class EyeToHandResult:
     """One fixed-camera solution and its per-sample consistency evidence."""
 
     base_T_camera: np.ndarray
-    tcp_T_board: np.ndarray
+    flange_T_board: np.ndarray
     residuals: list[dict[str, float]]
 
 
@@ -210,42 +210,42 @@ def estimate_board_poses(
 
 
 def _handeye(
-    base_T_tcp: Sequence[np.ndarray],
+    base_T_flange: Sequence[np.ndarray],
     camera_T_board: Sequence[np.ndarray],
     method: int,
 ) -> np.ndarray:
-    if len(base_T_tcp) != len(camera_T_board):
-        raise ValueError("TCP and board pose counts must match")
-    if len(base_T_tcp) < 15:
+    if len(base_T_flange) != len(camera_T_board):
+        raise ValueError("flange and board pose counts must match")
+    if len(base_T_flange) < 15:
         raise ValueError("at least 15 samples are required")
-    if rotation_span_deg(base_T_tcp) < 20.0:
-        raise ValueError("TCP rotational span must be at least 20 degrees")
+    if rotation_span_deg(base_T_flange) < 20.0:
+        raise ValueError("flange rotational span must be at least 20 degrees")
     rotation, translation = cv2.calibrateHandEye(
-        [transform[:3, :3] for transform in base_T_tcp],
-        [transform[:3, 3] for transform in base_T_tcp],
+        [transform[:3, :3] for transform in base_T_flange],
+        [transform[:3, 3] for transform in base_T_flange],
         [transform[:3, :3] for transform in camera_T_board],
         [transform[:3, 3] for transform in camera_T_board],
         method=method,
     )
-    tcp_T_camera = np.eye(4)
-    tcp_T_camera[:3, :3] = rotation
-    tcp_T_camera[:3, 3] = translation.reshape(3)
+    flange_T_camera = np.eye(4)
+    flange_T_camera[:3, :3] = rotation
+    flange_T_camera[:3, 3] = translation.reshape(3)
     if (
-        not np.isfinite(tcp_T_camera).all()
+        not np.isfinite(flange_T_camera).all()
         or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6)
         or not np.isclose(np.linalg.det(rotation), 1.0, atol=1e-6)
     ):
         raise ValueError("hand-eye solution is invalid; poses are underconstrained")
-    return tcp_T_camera
+    return flange_T_camera
 
 
 def solve_eye_in_hand(
-    base_T_tcp: Sequence[np.ndarray],
+    base_T_flange: Sequence[np.ndarray],
     camera_T_board: Sequence[np.ndarray],
 ) -> dict[str, np.ndarray]:
-    """Recover ``tcp_T_camera`` with both required hand-eye methods."""
+    """Recover ``flange_T_camera`` with both required hand-eye methods."""
     return {
-        name: _handeye(base_T_tcp, camera_T_board, method)
+        name: _handeye(base_T_flange, camera_T_board, method)
         for name, method in METHODS.items()
     }
 
@@ -264,22 +264,22 @@ def _average_fixed_camera_candidates(candidates: Sequence[np.ndarray]) -> np.nda
 
 
 def solve_eye_to_hand(
-    base_T_tcp: Sequence[np.ndarray],
+    base_T_flange: Sequence[np.ndarray],
     external_T_board: Sequence[np.ndarray],
 ) -> dict[str, EyeToHandResult]:
     """Recover a fixed ``base_T_camera`` through the moving board transform."""
     # OpenCV forms the relative AX=XB pairs internally.  Supplying
-    # board_T_external makes base_T_tcp @ X @ board_T_external constant, so
-    # the returned X is tcp_T_board rather than a fictitious moving camera.
+    # board_T_external makes base_T_flange @ X @ board_T_external constant,
+    # so the returned X is flange_T_board rather than a fictitious moving camera.
     board_T_external = [
         invert_transform(camera_T_board) for camera_T_board in external_T_board
     ]
     results = {}
     for name, method in METHODS.items():
-        tcp_T_board = _handeye(base_T_tcp, board_T_external, method)
+        flange_T_board = _handeye(base_T_flange, board_T_external, method)
         candidates = [
-            tcp @ tcp_T_board @ invert_transform(camera_T_board)
-            for tcp, camera_T_board in zip(base_T_tcp, external_T_board)
+            flange @ flange_T_board @ invert_transform(camera_T_board)
+            for flange, camera_T_board in zip(base_T_flange, external_T_board)
         ]
         base_T_camera = _average_fixed_camera_candidates(candidates)
         residuals = []
@@ -290,7 +290,7 @@ def solve_eye_to_hand(
             )
         results[name] = EyeToHandResult(
             base_T_camera=base_T_camera,
-            tcp_T_board=tcp_T_board,
+            flange_T_board=flange_T_board,
             residuals=residuals,
         )
     return results
@@ -316,13 +316,13 @@ def write_result(
     per_image_reprojection_errors: Sequence[float],
     extrinsics: Mapping[str, np.ndarray | EyeToHandResult],
     result_transform: str,
-    base_T_tcp: Sequence[np.ndarray],
+    base_T_flange: Sequence[np.ndarray],
     session_metadata: Mapping[str, Any],
 ) -> Path:
     """Write complete intrinsic, extrinsic, and quality evidence as JSON."""
     if set(extrinsics) != set(METHODS):
         raise ValueError("extrinsics must contain exactly park and horaud")
-    sample_count = len(base_T_tcp)
+    sample_count = len(base_T_flange)
     if len(per_image_reprojection_errors) != sample_count:
         raise ValueError("per-image reprojection errors must match the sample count")
     inverse_transform = _transform_name_inverse(result_transform)
@@ -335,11 +335,11 @@ def write_result(
             residuals = result.residuals
             if len(residuals) != sample_count:
                 raise ValueError("fixed-camera residuals must match the sample count")
-            tcp_T_board = result.tcp_T_board.tolist()
+            flange_T_board = result.flange_T_board.tolist()
         else:
             forward = np.asarray(result, dtype=np.float64)
             residuals = []
-            tcp_T_board = None
+            flange_T_board = None
         forward_matrices[name] = forward
         method_payload = {
             "transform": result_transform,
@@ -348,8 +348,8 @@ def write_result(
             "inverse_matrix": invert_transform(forward).tolist(),
             "residuals": residuals,
         }
-        if tcp_T_board is not None:
-            method_payload["tcp_T_board"] = tcp_T_board
+        if flange_T_board is not None:
+            method_payload["flange_T_board"] = flange_T_board
         method_payloads[name] = method_payload
     disagreement_translation, disagreement_degrees = transform_distance(
         forward_matrices["park"], forward_matrices["horaud"]
@@ -390,7 +390,7 @@ def write_result(
             "translation_m": disagreement_translation,
             "rotation_deg": disagreement_degrees,
         },
-        "diversity": diversity_report(base_T_tcp),
+        "diversity": diversity_report(base_T_flange),
     }
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -423,14 +423,16 @@ def _solve_session(session: Path, output: Path) -> tuple[Path, dict[str, Any]]:
     except KeyError as exc:
         raise ValueError("completion JSON is missing mode or camera") from exc
     validate_mode_camera(mode, camera)
-    base_T_tcp = [rtde_pose_to_transform(sample["tcp_pose"]) for sample in samples]
+    base_T_flange = [
+        ur5e_flange_from_joint_angles(sample["q_rad"]) for sample in samples
+    ]
     camera_matrix, distortion, rms, per_image_errors = fit_intrinsics(samples)
     camera_T_board = estimate_board_poses(samples, camera_matrix, distortion)
     if mode == "eye-in-hand":
-        extrinsics = solve_eye_in_hand(base_T_tcp, camera_T_board)
-        result_transform = "tcp_T_d435i"
+        extrinsics = solve_eye_in_hand(base_T_flange, camera_T_board)
+        result_transform = "flange_T_d435i"
     else:
-        extrinsics = solve_eye_to_hand(base_T_tcp, camera_T_board)
+        extrinsics = solve_eye_to_hand(base_T_flange, camera_T_board)
         result_transform = "base_T_external_camera"
     written = write_result(
         output,
@@ -441,7 +443,7 @@ def _solve_session(session: Path, output: Path) -> tuple[Path, dict[str, Any]]:
         per_image_reprojection_errors=per_image_errors,
         extrinsics=extrinsics,
         result_transform=result_transform,
-        base_T_tcp=base_T_tcp,
+        base_T_flange=base_T_flange,
         session_metadata=manifest,
     )
     return written, json.loads(written.read_text(encoding="utf-8"))

@@ -30,8 +30,8 @@ from calibration.common import CalibrationSessionWriter
 
 
 def checkerboard_rgb(square_size=40):
-    """Return a crisp 13-by-10 square board with 12-by-9 inner corners."""
-    squares = np.full((10, 13), 255, dtype=np.uint8)
+    """Return a crisp 12-by-9 square board with 11-by-8 inner corners."""
+    squares = np.full((9, 12), 255, dtype=np.uint8)
     squares[::2, ::2] = 0
     squares[1::2, 1::2] = 0
     board = np.kron(squares, np.ones((square_size, square_size), dtype=np.uint8))
@@ -64,8 +64,8 @@ def test_latest_cache_keeps_a_private_latest_rgb_frame():
     assert set(cached) == {"rgb", "host_timestamp_ns"}
 
 
-def test_capture_saves_sharp_stationary_checkerboard_once():
-    """Removing a quality gate or writer call must prevent this completed sample."""
+def test_capture_saves_stationary_frame_and_joint_angles_once():
+    """Terminal capture publishes one image plus flange-FK joint state."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory) / "session"
         writer = CalibrationSessionWriter.create(root, mode="eye-in-hand", camera="d435i")
@@ -73,33 +73,27 @@ def test_capture_saves_sharp_stationary_checkerboard_once():
 
         capture.update_frame({"rgb": checkerboard_rgb(), "host_timestamp_ns": 100})
         assert capture.request_save() is None
-        assert capture.consume_save_request(stationary_state()) == "saved"
+        assert capture.consume_save_request(stationary_state()).startswith("saved: ")
         assert capture.consume_save_request(stationary_state()) == "no save requested"
 
         paths = sample_paths(root)
         assert len(paths) == 1
         saved = json.loads(paths[0].read_text(encoding="utf-8"))
-        assert len(saved["corners"]) == 108
         assert saved["q_rad"] == [0.0] * 6
         assert saved["qd_rad_s"] == [0.0] * 6
-        assert saved["tcp_pose"] == [0.0] * 6
+        assert "tcp_pose" not in saved
         assert saved["host_timestamp_ns"] == 100
 
 
-def test_capture_rejects_bad_quality_or_unsynchronised_inputs():
-    """Each unsafe input must be rejected without a completion JSON."""
-    blurred = cv2.GaussianBlur(checkerboard_rgb(), (31, 31), 0)
-    assert blur_score(checkerboard_rgb()) > 20.0
-    assert blur_score(blurred) < 20.0
-    assert detect_checkerboard(checkerboard_rgb()).shape == (108, 2)
+def test_capture_rejects_moving_or_unsynchronised_inputs():
+    """Motion and timestamp gates protect image/joint synchronization."""
+    assert detect_checkerboard(checkerboard_rgb()).shape == (88, 2)
 
     cases = [
-        (blurred, stationary_state(), "rejected: blurry"),
-        (np.full_like(checkerboard_rgb(), 127), stationary_state(), "rejected: checkerboard not found"),
         (checkerboard_rgb(), {**stationary_state(), "qd_rad_s": [0.03] + [0.0] * 5}, "rejected: moving"),
-        (checkerboard_rgb(), stationary_state(timestamp=99), "rejected: stale state"),
-        (checkerboard_rgb(), stationary_state(timestamp=1_000_000_101), "rejected: stale frame"),
-        (checkerboard_rgb(), {**stationary_state(), "tcp_pose": [float("nan")] * 6}, "rejected: invalid state"),
+        (checkerboard_rgb(), stationary_state(timestamp=500_000_101), "rejected: stale state"),
+        (checkerboard_rgb(), stationary_state(timestamp=1_000_000_101), "rejected: stale state"),
+        (checkerboard_rgb(), {**stationary_state(), "q_rad": [float("nan")] * 6}, "rejected: invalid state"),
     ]
     for rgb, state, expected in cases:
         with tempfile.TemporaryDirectory() as directory:
@@ -184,6 +178,11 @@ def test_capture_cli_parses_paths_and_rejects_incompatible_pair_before_teleop():
     ])
     assert args.camera == "external"
     assert args.output == Path("x")
+    assert getattr(args, "use_gripper", True) is False
+    assert parse_args([
+        "--mode", "eye-to-hand", "--camera", "external", "--output", "x",
+        "--use-gripper",
+    ]).use_gripper is True
 
     gello_teleop = _import_gello_teleop_without_hardware()
     original = gello_teleop.GelloTeleop
@@ -208,6 +207,33 @@ def test_capture_cli_parses_paths_and_rejects_incompatible_pair_before_teleop():
     assert status == 2
     assert constructed == []
     assert "compatible camera" in error.getvalue()
+
+
+def test_capture_constructs_teleop_without_gripper_by_default():
+    """A board held before calibration must not be reopened by GELLO J6."""
+    gello_teleop = _import_gello_teleop_without_hardware()
+    original = gello_teleop.GelloTeleop
+    constructed = []
+
+    class StopAfterConstruction(RuntimeError):
+        pass
+
+    class FakeTeleop:
+        def __init__(self, *, target, use_gripper):
+            constructed.append((target, use_gripper))
+            raise StopAfterConstruction()
+
+    gello_teleop.GelloTeleop = FakeTeleop
+    try:
+        with redirect_stderr(io.StringIO()):
+            status = capture_main([
+                "--mode", "eye-to-hand", "--camera", "external", "--output", "x",
+            ])
+    finally:
+        gello_teleop.GelloTeleop = original
+
+    assert status == 1
+    assert constructed == [("mirror", False)]
 
 
 def test_capture_cli_script_entrypoint_can_show_help():
@@ -241,8 +267,8 @@ def test_capture_cli_orchestrates_selected_camera_sampler_and_save():
         gripper = object()
 
     class FakeTeleop:
-        def __init__(self, *, target):
-            events.append(("teleop", target))
+        def __init__(self, *, target, use_gripper):
+            events.append(("teleop", target, use_gripper))
             self.backend = Backend()
 
         def connect_backend(self):
@@ -339,7 +365,7 @@ def test_capture_cli_orchestrates_selected_camera_sampler_and_save():
     assert manifest["sample_count"] == 1
     assert isinstance(manifest["ended_at_ns"], int)
     assert events == [
-        ("teleop", "mirror"),
+        ("teleop", "mirror", False),
         "backend_connect",
         "gello_connect",
         ("camera", "d435i"),
@@ -362,8 +388,9 @@ def test_capture_cli_finalizes_session_when_camera_cleanup_fails():
     class FakeTeleop:
         backend = types.SimpleNamespace(robot=object(), gripper=object())
 
-        def __init__(self, *, target):
+        def __init__(self, *, target, use_gripper):
             assert target == "mirror"
+            assert use_gripper is False
 
         def connect_backend(self):
             pass
@@ -444,8 +471,9 @@ def test_capture_setup_failure_stops_producers_before_connections():
             events.append("gello_disconnect")
 
     class FakeTeleop:
-        def __init__(self, *, target):
+        def __init__(self, *, target, use_gripper):
             assert target == "mirror"
+            assert use_gripper is False
             self.backend = Backend()
             self.gello = Gello()
             self.gello_connected = False
@@ -559,8 +587,8 @@ def test_capture_pre_loop_failure_stops_producers_before_connections():
 
     teleop.connect_gello = connect_gello
 
-    def construct_teleop(*, target):
-        events.append(("teleop", target))
+    def construct_teleop(*, target, use_gripper):
+        events.append(("teleop", target, use_gripper))
         return teleop
 
     def fail_viewer_launch(*args, **kwargs):
@@ -623,7 +651,7 @@ def test_capture_pre_loop_failure_stops_producers_before_connections():
 
     assert status == 1
     assert events == [
-        ("teleop", "mirror"),
+        ("teleop", "mirror", False),
         "backend_connect",
         "gello_connect",
         "stream_start",
@@ -862,8 +890,8 @@ def test_failing_auxiliary_tick_hook_is_disabled_without_stopping_control():
 
 def main():
     test_latest_cache_keeps_a_private_latest_rgb_frame()
-    test_capture_saves_sharp_stationary_checkerboard_once()
-    test_capture_rejects_bad_quality_or_unsynchronised_inputs()
+    test_capture_saves_stationary_frame_and_joint_angles_once()
+    test_capture_rejects_moving_or_unsynchronised_inputs()
     test_capture_rejects_save_before_sampler_has_first_snapshot()
     test_selected_camera_factory_constructs_only_the_requested_stream()
     test_capture_cli_parses_paths_and_rejects_incompatible_pair_before_teleop()

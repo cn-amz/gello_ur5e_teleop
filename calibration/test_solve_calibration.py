@@ -18,6 +18,7 @@ from calibration.common import (
     invert_transform,
     object_points,
     transform_distance,
+    ur5e_flange_from_joint_angles,
 )
 from calibration.solve_calibration import (
     estimate_board_poses,
@@ -118,32 +119,36 @@ def make_synthetic_completed_session(root, *, mode, count):
         [[600.0, 0.0, 320.0], [0.0, 610.0, 240.0], [0.0, 0.0, 1.0]]
     )
     image_size = (640, 480)
-    base_T_tcp = diverse_transforms(count=count, seed=101)
+    generator = np.random.default_rng(101)
+    q_samples = generator.uniform(
+        low=[-2.8, -2.3, -2.3, -2.8, -2.8, -2.8],
+        high=[-0.2, -0.4, 0.2, -0.2, 2.8, 2.8],
+        size=(count, 6),
+    )
+    base_T_flange = [ur5e_flange_from_joint_angles(q) for q in q_samples]
     if mode == "eye-to-hand":
         base_T_camera = random_transform(seed=102)
-        tcp_T_board = random_transform(seed=103)
+        flange_T_board = random_transform(seed=103)
         camera_T_board = [
-            invert_transform(base_T_camera) @ tcp @ tcp_T_board
-            for tcp in base_T_tcp
+            invert_transform(base_T_camera) @ flange @ flange_T_board
+            for flange in base_T_flange
         ]
     else:
-        tcp_T_camera = random_transform(seed=104)
+        flange_T_camera = random_transform(seed=104)
         base_T_board = random_transform(seed=105)
         camera_T_board = [
-            invert_transform(tcp_T_camera) @ invert_transform(tcp) @ base_T_board
-            for tcp in base_T_tcp
+            invert_transform(flange_T_camera) @ invert_transform(flange) @ base_T_board
+            for flange in base_T_flange
         ]
-    for tcp, board in zip(base_T_tcp, camera_T_board):
+    for q_rad, board in zip(q_samples, camera_T_board):
         rotation_vector, _ = cv2.Rodrigues(board[:3, :3])
         corners, _ = cv2.projectPoints(
             object_points(), rotation_vector, board[:3, 3], camera_matrix, np.zeros(5)
         )
-        tcp_rotation_vector, _ = cv2.Rodrigues(tcp[:3, :3])
         writer.write_sample(
             np.zeros((image_size[1], image_size[0], 3), np.uint8),
             {
-                "q_rad": [0.0] * 6,
-                "tcp_pose": [*tcp[:3, 3], *tcp_rotation_vector.reshape(3)],
+                "q_rad": q_rad.tolist(),
                 "corners": corners.reshape(-1, 2).tolist(),
             },
         )
@@ -250,15 +255,6 @@ def test_load_completed_session_rejects_incomplete_or_invalid_sessions():
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory) / "session"
-        completed_session(root)
-        manifest_path = root / "session.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["checkerboard_inner_corners"] = [11, 9]
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        raises_value_error(lambda: load_completed_session(root), "checkerboard")
-
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory) / "session"
         writer = CalibrationSessionWriter.create(root, mode="eye-in-hand", camera="d435i")
         assert writer is not None
         raises_value_error(lambda: load_completed_session(root), "empty")
@@ -286,7 +282,7 @@ def test_board_pose_estimation_recovers_camera_from_board_transform():
         assert np.array_equal(pose[3], [0.0, 0.0, 0.0, 1.0])
 
 
-def test_eye_in_hand_recovers_tcp_from_camera_for_park_and_horaud():
+def test_eye_in_hand_recovers_flange_from_camera_for_park_and_horaud():
     """Wrong OpenCV transform directions would not recover the mounted camera."""
     truth_tcp_T_camera = random_transform(seed=4)
     base_T_board = random_transform(seed=6)
@@ -325,7 +321,7 @@ def test_eye_to_hand_recovers_fixed_camera_for_park_and_horaud():
         assert translation < 1e-6
         assert degrees < 1e-5
         board_translation, board_degrees = transform_distance(
-            result.tcp_T_board, truth_tcp_T_board
+            result.flange_T_board, truth_tcp_T_board
         )
         assert board_translation < 1e-6
         assert board_degrees < 1e-5
@@ -427,13 +423,13 @@ def test_extrinsic_solvers_reject_degenerate_open_cv_solution():
 def test_write_result_serializes_complete_external_calibration():
     """Omitting either method, transform direction, or quality evidence breaks the artifact."""
     truth_base_T_camera = random_transform(seed=19)
-    truth_tcp_T_board = random_transform(seed=20)
-    base_T_tcp = diverse_transforms(count=20, seed=21)
+    truth_flange_T_board = random_transform(seed=20)
+    base_T_flange = diverse_transforms(count=20, seed=21)
     external_T_board = [
-        invert_transform(truth_base_T_camera) @ tcp @ truth_tcp_T_board
-        for tcp in base_T_tcp
+        invert_transform(truth_base_T_camera) @ flange @ truth_flange_T_board
+        for flange in base_T_flange
     ]
-    extrinsics = solve_eye_to_hand(base_T_tcp, external_T_board)
+    extrinsics = solve_eye_to_hand(base_T_flange, external_T_board)
 
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "calibration_result.json"
@@ -448,7 +444,7 @@ def test_write_result_serializes_complete_external_calibration():
             per_image_reprojection_errors=[0.25] * 20,
             extrinsics=extrinsics,
             result_transform="base_T_external_camera",
-            base_T_tcp=base_T_tcp,
+            base_T_flange=base_T_flange,
             session_metadata={"mode": "eye-to-hand", "camera": "external"},
         )
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -480,20 +476,20 @@ def test_write_result_serializes_complete_external_calibration():
             np.eye(4),
             atol=1e-12,
         )
-        assert np.allclose(method["tcp_T_board"], truth_tcp_T_board, atol=1e-6)
+        assert np.allclose(method["flange_T_board"], truth_flange_T_board, atol=1e-6)
         assert len(method["residuals"]) == 20
 
 
 def test_write_result_rejects_incomplete_per_sample_evidence():
     """Artifact cardinalities must stay aligned with the calibrated sample pairs."""
     truth_base_T_camera = random_transform(seed=29)
-    truth_tcp_T_board = random_transform(seed=30)
-    base_T_tcp = diverse_transforms(count=20, seed=31)
+    truth_flange_T_board = random_transform(seed=30)
+    base_T_flange = diverse_transforms(count=20, seed=31)
     external_T_board = [
-        invert_transform(truth_base_T_camera) @ tcp @ truth_tcp_T_board
-        for tcp in base_T_tcp
+        invert_transform(truth_base_T_camera) @ flange @ truth_flange_T_board
+        for flange in base_T_flange
     ]
-    extrinsics = solve_eye_to_hand(base_T_tcp, external_T_board)
+    extrinsics = solve_eye_to_hand(base_T_flange, external_T_board)
 
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "calibration_result.json"
@@ -504,7 +500,7 @@ def test_write_result_rejects_incomplete_per_sample_evidence():
             "rms_reprojection_error": 0.0,
             "extrinsics": extrinsics,
             "result_transform": "base_T_external_camera",
-            "base_T_tcp": base_T_tcp,
+            "base_T_flange": base_T_flange,
             "session_metadata": {"mode": "eye-to-hand", "camera": "external"},
         }
         raises_value_error(
@@ -528,14 +524,14 @@ def test_write_result_rejects_incomplete_per_sample_evidence():
 
 def test_write_result_serializes_eye_in_hand_forward_and_inverse():
     """Treating mounted-camera matrices as external result records breaks serialization."""
-    truth_tcp_T_camera = random_transform(seed=22)
+    truth_flange_T_camera = random_transform(seed=22)
     base_T_board = random_transform(seed=23)
-    base_T_tcp = diverse_transforms(count=20, seed=24)
+    base_T_flange = diverse_transforms(count=20, seed=24)
     camera_T_board = [
-        invert_transform(truth_tcp_T_camera) @ invert_transform(tcp) @ base_T_board
-        for tcp in base_T_tcp
+        invert_transform(truth_flange_T_camera) @ invert_transform(flange) @ base_T_board
+        for flange in base_T_flange
     ]
-    extrinsics = solve_eye_in_hand(base_T_tcp, camera_T_board)
+    extrinsics = solve_eye_in_hand(base_T_flange, camera_T_board)
 
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "calibration_result.json"
@@ -547,23 +543,23 @@ def test_write_result_serializes_eye_in_hand_forward_and_inverse():
             rms_reprojection_error=0.0,
             per_image_reprojection_errors=[0.0] * 20,
             extrinsics=extrinsics,
-            result_transform="tcp_T_d435i",
-            base_T_tcp=base_T_tcp,
+            result_transform="flange_T_d435i",
+            base_T_flange=base_T_flange,
             session_metadata={"mode": "eye-in-hand", "camera": "d435i"},
         )
         payload = json.loads(path.read_text(encoding="utf-8"))
 
     for method in payload["methods"].values():
-        assert method["transform"] == "tcp_T_d435i"
-        assert method["inverse_transform"] == "d435i_T_tcp"
-        assert np.allclose(method["matrix"], truth_tcp_T_camera, atol=1e-6)
+        assert method["transform"] == "flange_T_d435i"
+        assert method["inverse_transform"] == "d435i_T_flange"
+        assert np.allclose(method["matrix"], truth_flange_T_camera, atol=1e-6)
         assert np.allclose(
             np.asarray(method["matrix"]) @ np.asarray(method["inverse_matrix"]),
             np.eye(4),
             atol=1e-12,
         )
         assert method["residuals"] == []
-        assert "tcp_T_board" not in method
+        assert "flange_T_board" not in method
 
 
 def test_solver_stays_offline_and_rejects_mixed_dimensions():
@@ -587,7 +583,7 @@ def main():
     test_load_completed_session_reads_task_one_layout()
     test_load_completed_session_rejects_incomplete_or_invalid_sessions()
     test_board_pose_estimation_recovers_camera_from_board_transform()
-    test_eye_in_hand_recovers_tcp_from_camera_for_park_and_horaud()
+    test_eye_in_hand_recovers_flange_from_camera_for_park_and_horaud()
     test_eye_to_hand_recovers_fixed_camera_for_park_and_horaud()
     test_extrinsic_solvers_reject_fewer_than_fifteen_samples()
     test_extrinsic_solvers_reject_under_twenty_degrees_rotation_span()

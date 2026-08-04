@@ -28,7 +28,7 @@ from calibration.common import (
 
 
 def detect_checkerboard(rgb: np.ndarray) -> np.ndarray | None:
-    """Return the 108 checkerboard corners in RGB pixels, if all are visible."""
+    """Return all 11×8 checkerboard corners in RGB pixels, if visible."""
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     found, corners = cv2.findChessboardCornersSB(gray, CHECKERBOARD_INNER_CORNERS)
     if not found:
@@ -172,10 +172,9 @@ class CalibrationCapture:
             return "rejected: invalid state"
         q_rad = _finite_vector(state, "q_rad")
         qd_rad_s = _finite_vector(state, "qd_rad_s")
-        tcp_pose = _finite_vector(state, "tcp_pose")
         state_timestamp = _timestamp(state.get("host_timestamp_ns"))
         frame_timestamp = _timestamp(frame["host_timestamp_ns"])
-        if (q_rad is None or qd_rad_s is None or tcp_pose is None
+        if (q_rad is None or qd_rad_s is None
                 or state_timestamp is None or frame_timestamp is None):
             return "rejected: invalid state"
         # Camera runs at 30 Hz while HardwareStateSampler runs at 20 Hz.
@@ -189,7 +188,6 @@ class CalibrationCapture:
         path = self.writer.write_sample(rgb, {
             "q_rad": q_rad,
             "qd_rad_s": qd_rad_s,
-            "tcp_pose": tcp_pose,
             "host_timestamp_ns": state_timestamp,
         })
         return f"saved: {path.as_posix()} (sample {path.stem})"
@@ -233,6 +231,10 @@ def parse_args(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--resume", action="store_true",
                         help="append samples to an existing matching session")
+    parser.add_argument(
+        "--use-gripper", action="store_true",
+        help="allow GELLO J6 to command the real gripper (disabled by default)",
+    )
     return parser.parse_args(argv)
 
 
@@ -313,7 +315,10 @@ def main(argv=None):
                       file=sys.stderr)
 
     try:
-        teleop = GelloTeleop(target="mirror")
+        # Calibration needs only joint feedback.  Keeping the gripper out of
+        # this teleop loop preserves a manually clamped checkerboard and
+        # prevents GELLO J6 from opening it during WAITING.
+        teleop = GelloTeleop(target="mirror", use_gripper=args.use_gripper)
         teleop.connect_backend()
         teleop.connect_gello()
 
