@@ -119,6 +119,9 @@ class DHGripper:
         reply = self._transact(request, 8)
         if reply is None:
             return False
+        if reply != request:
+            self.error_count += 1
+            return False
         self.write_count += 1
         return True
 
@@ -401,6 +404,55 @@ def _selftest_offline():
     check("read frame is 8 bytes",
           len(read_frame + crc16_modbus(read_frame)) == 8)
 
+    print("\n[A4b] function 0x06 acknowledgement validation")
+
+    class FixedReplySerial:
+        def __init__(self, payload):
+            self.reply = payload + crc16_modbus(payload)
+            self.write_attempted = threading.Event()
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, _frame):
+            self.write_attempted.set()
+
+        def read(self, _expected_length):
+            return self.reply
+
+    write_address = config.REG_POSITION
+    write_value = 500
+    valid_payload = struct.pack(">BBHH", 1, 0x06, write_address, write_value)
+    mismatch_payloads = [
+        ("slave", struct.pack(">BBHH", 2, 0x06,
+                              write_address, write_value)),
+        ("function", struct.pack(">BBHH", 1, 0x03,
+                                 write_address, write_value)),
+        ("register", struct.pack(">BBHH", 1, 0x06,
+                                 write_address + 1, write_value)),
+        ("value", struct.pack(">BBHH", 1, 0x06,
+                              write_address, write_value + 1)),
+    ]
+
+    for field, payload in mismatch_payloads:
+        g = DHGripper(slave_id=1)
+        g.serial = FixedReplySerial(payload)
+        acknowledged = g.write_register(write_address, write_value)
+        check(f"CRC-valid reply with mismatched {field} is rejected",
+              acknowledged is False)
+        check(f"mismatched {field} counts as one protocol error",
+              g.error_count == 1, f"errors={g.error_count}")
+        check(f"mismatched {field} does not count as a write",
+              g.write_count == 0, f"writes={g.write_count}")
+
+    g = DHGripper(slave_id=1)
+    g.serial = FixedReplySerial(valid_payload)
+    acknowledged = g.write_register(write_address, write_value)
+    check("exact function 0x06 echo is acknowledged", acknowledged is True)
+    check("exact echo counts as one write with no error",
+          g.write_count == 1 and g.error_count == 0,
+          f"writes={g.write_count}, errors={g.error_count}")
+
     print("\n[A5] target clamping without a device")
     g = DHGripper.__new__(DHGripper)
     g._target_lock = threading.Lock()
@@ -448,6 +500,27 @@ def _selftest_offline():
         time.sleep(0.001)
     g.stop_thread()
     check("successful Modbus write is acknowledged", acknowledged is True)
+
+    print("\n[A7b] mismatched echo cannot advance writer acknowledgement")
+    g = DHGripper(slave_id=1)
+    mismatched_value = struct.pack(
+        ">BBHH", 1, 0x06, config.REG_POSITION, 1)
+    serial = FixedReplySerial(mismatched_value)
+    g.serial = serial
+    g.set_from_ctrl_255(255.0)
+    g.start_thread(rate=1000.0)
+    attempted = serial.write_attempted.wait(timeout=0.2)
+    deadline = time.time() + 0.2
+    while (g._last_written is None and g.error_count == 0
+           and time.time() < deadline):
+        time.sleep(0.001)
+    mismatched_ack = g.set_from_ctrl_255(255.0)
+    g.stop_thread()
+    check("background writer received the CRC-valid mismatched echo", attempted)
+    check("mismatched echo is not reported acknowledged",
+          mismatched_ack is False)
+    check("mismatched echo leaves last-written acknowledgement unchanged",
+          g._last_written is None, f"last_written={g._last_written}")
 
     return passed, failed
 
