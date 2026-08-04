@@ -257,13 +257,14 @@ def test_execute_startup_timeout_never_starts_control_or_moves(tmp_path):
     """The execute path must stay inert until its first fresh camera pair."""
     clock = ManualClock()
     backend = FakeBackend()
+    audit_root = tmp_path / "execute_startup_timeout"
     controller = AutonomyController(
         backend=backend,
         frames=ExpiredFrames(),
         worker=FakeWorker(),
         state_reader=lambda: np.zeros(7, np.float32),
         mode=RunMode.EXECUTING,
-        audit_root=tmp_path,
+        audit_root=audit_root,
         monotonic_ns=clock,
         sleep=lambda seconds: clock.advance(seconds * 1e9),
         startup_sensor_timeout_ns=40_000_000,
@@ -275,7 +276,7 @@ def test_execute_startup_timeout_never_starts_control_or_moves(tmp_path):
     assert backend.holds == []
     assert backend.disengaged is True
     assert backend.closed is True
-    events = read_events(tmp_path)
+    events = read_events(audit_root)
     assert any(event["event"] == "sensor_wait" for event in events)
     assert any(
         event["event"] == "stop" and event["reason"] == "sensor_startup_timeout"
