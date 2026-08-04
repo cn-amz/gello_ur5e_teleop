@@ -42,6 +42,7 @@ class BackendStepResult:
     ok: bool
     message: str
     gripper_applied: bool = False
+    gripper_permission: str = "normal"
 
     def __iter__(self):
         yield self.ok
@@ -268,27 +269,43 @@ class RealBackend(TeleopBackend):
             self._last_health_check = now
             ok, msg = self.robot.is_healthy()
             if not ok:
-                return BackendStepResult(False, f"robot not healthy: {msg}")
+                return BackendStepResult(
+                    False, f"robot not healthy: {msg}",
+                    gripper_permission="blocked")
 
         result = self.filter.filter(joint_target, dt=dt, now=now)
         if result.disengage:
-            return BackendStepResult(False, result.reason)
+            return BackendStepResult(
+                False, result.reason, gripper_permission="blocked")
         if result.target is not None:
             if not self.robot.servo_joints(result.target):
-                return BackendStepResult(False, "servoJ rejected by robot controller")
+                return BackendStepResult(
+                    False, "servoJ rejected by robot controller",
+                    gripper_permission="blocked")
         else:
             # The filter withheld a target (stale input, a vetoed pose). That
             # is a hold, not a disconnect — but the watchdog cannot tell the
             # difference, so keep the script alive explicitly or a long hold
             # ends the session the same way a silent WAITING phase did.
             if not self.robot.keep_alive():
-                return BackendStepResult(False, "RTDE watchdog keepalive failed")
+                return BackendStepResult(
+                    False, "RTDE watchdog keepalive failed",
+                    gripper_permission="blocked")
 
-        gripper_applied = self._apply_gripper(gripper_ctrl) if result.accepted else False
+        if result.accepted:
+            gripper_permission = "normal"
+            gripper_applied = self._apply_gripper(gripper_ctrl)
+        elif result.allow_gripper_close:
+            gripper_permission = "close_only"
+            gripper_applied = self._apply_gripper_close_only(gripper_ctrl)
+        else:
+            gripper_permission = "blocked"
+            gripper_applied = False
         return BackendStepResult(
             True,
             result.reason if not result.accepted else "ok",
             gripper_applied,
+            gripper_permission,
         )
 
     def hold(self, q, gripper_ctrl=None):
@@ -318,6 +335,13 @@ class RealBackend(TeleopBackend):
             self.gripper.set_from_ctrl_255(ctrl)
             return True
         return False
+
+    def _apply_gripper_close_only(self, gripper_ctrl):
+        ctrl = float(np.clip(gripper_ctrl, 0.0, 255.0))
+        previous = 0.0 if self._last_gripper_ctrl is None else self._last_gripper_ctrl
+        if ctrl <= previous + 1.0:
+            return False
+        return self._apply_gripper(ctrl)
 
     def status_line(self):
         # servo= is the count that actually left for the robot. Without it the

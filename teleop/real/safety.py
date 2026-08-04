@@ -70,15 +70,17 @@ class FilterResult:
         disengage:  True if the caller must leave TELEOP and stop the robot
     """
 
-    __slots__ = ("target", "accepted", "clamped", "reason", "disengage")
+    __slots__ = ("target", "accepted", "clamped", "reason", "disengage",
+                 "allow_gripper_close")
 
     def __init__(self, target=None, accepted=True, clamped=None,
-                 reason="", disengage=False):
+                 reason="", disengage=False, allow_gripper_close=False):
         self.target = target
         self.accepted = accepted
         self.clamped = clamped or []
         self.reason = reason
         self.disengage = disengage
+        self.allow_gripper_close = allow_gripper_close
 
     def __repr__(self):
         if self.disengage:
@@ -303,7 +305,8 @@ class SafetyFilter:
                 return self._hold(
                     now,
                     f"TCP z={tcp_z * 100:.1f}cm below floor "
-                    f"{self.min_tcp_height * 100:.0f}cm")
+                    f"{self.min_tcp_height * 100:.0f}cm",
+                    allow_gripper_close=True)
 
         # Commit. accepted=True because the *input* was trustworthy; any
         # entries in `clamped` describe output shaping, which is normal.
@@ -316,7 +319,7 @@ class SafetyFilter:
 
     # ── Internals ────────────────────────────────────────────────
 
-    def _hold(self, now, reason):
+    def _hold(self, now, reason, *, allow_gripper_close=False):
         """Hold the previous target, or request disengage if input is stale.
 
         Holding decays the stored velocity to zero so that when good input
@@ -334,7 +337,8 @@ class SafetyFilter:
 
         self.prev_velocity = np.zeros(6)
         return FilterResult(target=self.prev_target.copy(),
-                            accepted=False, clamped=["hold"], reason=reason)
+                            accepted=False, clamped=["hold"], reason=reason,
+                            allow_gripper_close=allow_gripper_close)
 
     def summary(self):
         """One-line diagnostic string for the teleop status output."""

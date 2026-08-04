@@ -186,13 +186,27 @@ ok, msg = b.step(START, 255.0)
 check("step reports the servoJ rejection", ok is False, msg)
 check("rejected servoJ does not update gripper", b.gripper.commands == [])
 
-print("[8e] a safety-vetoed policy action does not update the gripper")
+print("[8e] a floor-vetoed action may close but never open the gripper")
 b = new(fk=lambda q: 0.01); b.gripper = FakeGripper()
-outcome = b.step(START, 255.0)
-ok, msg = outcome
+close = b.step(START, 255.0)
+ok, msg = close
 check("floor veto remains a hold", ok is True, msg)
-check("vetoed action does not update gripper", b.gripper.commands == [])
-check("vetoed action reports gripper not applied", outcome.gripper_applied is False)
+check("floor veto grants close-only permission",
+      close.gripper_permission == "close_only")
+check("floor veto applies a closing command", b.gripper.commands == [255.0])
+check("closing command is reported applied", close.gripper_applied is True)
+
+open_attempt = b.step(START, 0.0)
+check("floor veto remains close-only on a later action",
+      open_attempt.gripper_permission == "close_only")
+check("floor veto never opens a gripper", b.gripper.commands == [255.0])
+check("blocked opening is not reported applied", open_attempt.gripper_applied is False)
+
+b = new(); b.gripper = FakeGripper()
+invalid = b.step(np.full(6, np.nan), 255.0)
+check("invalid arm input keeps gripper blocked",
+      invalid.gripper_permission == "blocked")
+check("invalid arm input does not close gripper", b.gripper.commands == [])
 
 print("[8b] every engaged frame feeds the watchdog somehow")
 # The watchdog does not care whether the input is a servoJ or a kick, only
