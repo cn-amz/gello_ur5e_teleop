@@ -45,6 +45,26 @@ def test_publish_rejects_result_with_no_unexpired_action():
         raise AssertionError("fully expired chunk must be rejected")
 
 
+def test_dispatch_fast_forwards_after_a_control_loop_stall():
+    scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
+    scheduler.publish(result(0, 1))
+    assert scheduler.next_action_at(0)[0] == 7  # publish starts at row 1
+    # A 100 ms stall makes rows 2-4 stale.  Row 5 is the first current row.
+    assert scheduler.next_action_at(100_000_000)[0] == 35
+    assert scheduler.next_action_at(120_000_000)[0] == 42
+
+
+def test_dispatch_rejects_a_chunk_that_expires_while_the_loop_is_stalled():
+    scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
+    scheduler.publish(result(0, 1))
+    try:
+        scheduler.next_action_at(1_000_000_000)
+    except StaleActionChunk:
+        pass
+    else:
+        raise AssertionError("a stalled loop must not replay an expired chunk")
+
+
 def test_publish_rejects_invalid_data_and_older_result():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
     try:
@@ -60,5 +80,7 @@ def test_publish_rejects_invalid_data_and_older_result():
 if __name__ == "__main__":
     test_publish_skips_actions_expired_during_236ms_inference()
     test_publish_rejects_result_with_no_unexpired_action()
+    test_dispatch_fast_forwards_after_a_control_loop_stall()
+    test_dispatch_rejects_a_chunk_that_expires_while_the_loop_is_stalled()
     test_publish_rejects_invalid_data_and_older_result()
     print("PASS latency-compensated action scheduling")

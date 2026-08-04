@@ -39,9 +39,10 @@ class SharedObservationMailbox:
 
     Transferring a 1.8 MB RGB pair through ``Manager.Queue`` serializes it in
     the 50 Hz control process.  Instead, the parent copies each latest pair
-    into shared memory and the CUDA child copies one coherent snapshot when it
-    becomes free.  IPC itself is only a shared sequence number, never image
-    payloads.
+    into shared memory only when its lock is immediately available; otherwise
+    it drops that already-stale observation.  The CUDA child copies one
+    coherent snapshot when it becomes free.  IPC itself is only a shared
+    sequence number, never image payloads.
     """
 
     CAMERA_SHAPE = (480, 640, 3)
@@ -127,7 +128,11 @@ class SharedObservationMailbox:
             raise ValueError("camera frames must be uint8")
         if state.shape != self.STATE_SHAPE or not np.all(np.isfinite(state)):
             raise ValueError("state must be seven finite float values")
-        with self._descriptor.lock:
+        # The 50 Hz RTDE parent must never wait behind a CUDA child copying
+        # two RGB frames.  A later control tick will publish a newer frame.
+        if not self._descriptor.lock.acquire(False):
+            return False
+        try:
             np.copyto(self._cam1, cam1)
             np.copyto(self._cam2, cam2)
             np.copyto(self._state, state)
@@ -136,7 +141,9 @@ class SharedObservationMailbox:
             self._descriptor.observed_ns.value = int(observation.observed_ns)
             self._descriptor.requested_ns.value = int(request.requested_ns)
             self._descriptor.sequence.value += 1
-            return int(self._descriptor.sequence.value)
+            return True
+        finally:
+            self._descriptor.lock.release()
 
     def snapshot_after(self, sequence):
         """Return the newest coherent request newer than *sequence*, if any."""
@@ -274,8 +281,7 @@ class InferenceWorkerHandle:
     def submit(self, request):
         if not isinstance(request, InferenceRequest):
             raise ValueError("request must be an InferenceRequest")
-        self._observations.publish(request)
-        return True
+        return self._observations.publish(request)
 
     def take_result(self):
         self._check_status()

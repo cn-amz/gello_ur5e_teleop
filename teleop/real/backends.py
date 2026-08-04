@@ -15,6 +15,7 @@ Mirror also supplies the forward kinematics the safety filter's TCP floor
 check needs, which is why it is the recommended real-hardware mode.
 """
 
+from dataclasses import dataclass
 import time
 
 import numpy as np
@@ -25,6 +26,26 @@ try:
 except ImportError:
     import config
     from safety import SafetyFilter
+
+
+@dataclass(frozen=True)
+class BackendStepResult:
+    """Outcome of one backend command, preserving gripper truth separately.
+
+    ``ok`` only says that the command stream may continue: a safety-filter
+    hold is therefore ``ok=True``.  ``gripper_applied`` says whether this
+    specific command actually wrote the physical (or simulated) gripper and
+    is what policy-state feedback must use.  Iteration preserves the legacy
+    ``ok, message = backend.step(...)`` call sites.
+    """
+
+    ok: bool
+    message: str
+    gripper_applied: bool = False
+
+    def __iter__(self):
+        yield self.ok
+        yield self.message
 
 
 class TeleopBackend:
@@ -63,7 +84,8 @@ class TeleopBackend:
             gripper_ctrl: 0-255, Robotiq convention (0 open, 255 closed)
 
         Returns:
-            (ok, message) — ok=False asks the teleop loop to disengage
+            ``BackendStepResult``.  It supports ``ok, message = ...``;
+            ``ok=False`` asks the teleop loop to disengage.
         """
         raise NotImplementedError
 
@@ -120,9 +142,10 @@ class SimBackend(TeleopBackend):
         if joint_target is not None:
             for i, t in enumerate(joint_target):
                 self.sim.data.ctrl[self.sim.actuator_ids[i]] = t
-        self.sim.data.ctrl[self.sim.gripper_actuator_id] = float(gripper_ctrl)
+        if gripper_ctrl is not None:
+            self.sim.data.ctrl[self.sim.gripper_actuator_id] = float(gripper_ctrl)
         self.sim.physics_step()
-        return True, "ok"
+        return BackendStepResult(True, "ok", gripper_ctrl is not None)
 
     def hold(self, q, gripper_ctrl=None):
         # MuJoCo position actuators default to ctrl=0, so the home pose has
@@ -245,25 +268,28 @@ class RealBackend(TeleopBackend):
             self._last_health_check = now
             ok, msg = self.robot.is_healthy()
             if not ok:
-                return False, f"robot not healthy: {msg}"
+                return BackendStepResult(False, f"robot not healthy: {msg}")
 
         result = self.filter.filter(joint_target, dt=dt, now=now)
         if result.disengage:
-            return False, result.reason
+            return BackendStepResult(False, result.reason)
         if result.target is not None:
             if not self.robot.servo_joints(result.target):
-                return False, "servoJ rejected by robot controller"
+                return BackendStepResult(False, "servoJ rejected by robot controller")
         else:
             # The filter withheld a target (stale input, a vetoed pose). That
             # is a hold, not a disconnect — but the watchdog cannot tell the
             # difference, so keep the script alive explicitly or a long hold
             # ends the session the same way a silent WAITING phase did.
             if not self.robot.keep_alive():
-                return False, "RTDE watchdog keepalive failed"
+                return BackendStepResult(False, "RTDE watchdog keepalive failed")
 
-        if result.accepted:
-            self._apply_gripper(gripper_ctrl)
-        return True, result.reason if not result.accepted else "ok"
+        gripper_applied = self._apply_gripper(gripper_ctrl) if result.accepted else False
+        return BackendStepResult(
+            True,
+            result.reason if not result.accepted else "ok",
+            gripper_applied,
+        )
 
     def hold(self, q, gripper_ctrl=None):
         # No *motion* command: with no servoJ stream the controller holds the
@@ -284,12 +310,14 @@ class RealBackend(TeleopBackend):
 
     def _apply_gripper(self, gripper_ctrl):
         if self.gripper is None:
-            return
+            return False
         ctrl = float(np.clip(gripper_ctrl, 0.0, 255.0))
         if self._last_gripper_ctrl is None or \
                 abs(ctrl - self._last_gripper_ctrl) > 1.0:
             self._last_gripper_ctrl = ctrl
             self.gripper.set_from_ctrl_255(ctrl)
+            return True
+        return False
 
     def status_line(self):
         # servo= is the count that actually left for the robot. Without it the
@@ -376,12 +404,14 @@ class MirrorBackend(TeleopBackend):
         self.real.disengage()
 
     def step(self, joint_target, gripper_ctrl):
-        ok, msg = self.real.step(joint_target, gripper_ctrl)
+        outcome = self.real.step(joint_target, gripper_ctrl)
+        ok, msg = outcome
+        gripper_applied = bool(getattr(outcome, "gripper_applied", ok and msg == "ok"))
         # Mirror what the filter actually passed to the robot, not the raw
         # request — that is the whole point of this mode.
         sent = self.real.filter.prev_target
-        self.sim.step(sent, gripper_ctrl)
-        return ok, msg
+        self.sim.step(sent, gripper_ctrl if gripper_applied else None)
+        return BackendStepResult(ok, msg, gripper_applied)
 
     def hold(self, q, gripper_ctrl=None):
         ok = self.real.hold(q, gripper_ctrl)

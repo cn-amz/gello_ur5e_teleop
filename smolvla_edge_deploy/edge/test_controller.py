@@ -17,6 +17,8 @@ from smolvla_edge_deploy.edge.autonomy_types import (
     SensorNotReady,
 )
 from smolvla_edge_deploy.edge.controller import AutonomyController, RunMode
+from smolvla_edge_deploy.edge.autonomy import RobotStateReader
+from teleop.real.backends import BackendStepResult, RealBackend
 
 
 class FakeClock:
@@ -42,7 +44,7 @@ class ManualClock:
 
 
 class FakeBackend:
-    def __init__(self, step_ok=True, step_message="ok"):
+    def __init__(self, step_ok=True, step_message="ok", gripper_applied=True):
         self.steps = []
         self.holds = []
         self.connect_calls = 0
@@ -51,6 +53,7 @@ class FakeBackend:
         self.gripper_writes = 0
         self.step_ok = step_ok
         self.step_message = step_message
+        self.gripper_applied = gripper_applied
 
     def connect(self):
         self.connect_calls += 1
@@ -67,7 +70,9 @@ class FakeBackend:
 
     def step(self, joints, gripper_ctrl):
         self.steps.append(("would_send", np.asarray(joints).copy(), gripper_ctrl))
-        return self.step_ok, self.step_message
+        return BackendStepResult(
+            self.step_ok, self.step_message, self.gripper_applied
+        )
 
     def hold(self, q, gripper_ctrl):
         ctrl = None if gripper_ctrl is None else float(gripper_ctrl)
@@ -196,6 +201,52 @@ def test_hold_is_watchdog_only_and_never_reissues_gripper(tmp_path):
     assert backend.holds[-1][1] is None
 
 
+def test_safety_hold_does_not_falsify_policy_gripper_state(tmp_path):
+    """A RealBackend-style filter veto must preserve the previous feedback."""
+    start = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
+
+    class FakeRobot:
+        def get_joint_positions(self):
+            return start.copy()
+
+        def servo_joints(self, _target):
+            return True
+
+        def keep_alive(self):
+            return True
+
+        def is_healthy(self):
+            return True, "ok"
+
+    class FakeGripper:
+        def __init__(self):
+            self.commands = []
+
+        def set_from_ctrl_255(self, ctrl):
+            self.commands.append(ctrl)
+
+    backend = RealBackend(
+        dry_run=True, use_gripper=False, fk_check=lambda _q: 0.01
+    )
+    backend.robot = FakeRobot()
+    backend.gripper = FakeGripper()
+    backend.engage(start)
+    reader = RobotStateReader(backend)
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=reader,
+        mode=RunMode.EXECUTING,
+        audit_root=tmp_path,
+    )
+    audit = MemoryAudit()
+    controller._dispatch(audit, np.concatenate((start, [1.0])).astype(np.float32))
+    assert reader()[-1] == 0.0
+    assert backend.gripper.commands == []
+    assert audit.events[-1]["gripper_applied"] is False
+
+
 def test_stale_inference_result_stops_before_dispatch(tmp_path):
     backend = FakeBackend()
     controller = AutonomyController(
@@ -295,10 +346,12 @@ def test_overrun_resyncs_without_a_servoj_burst(tmp_path):
         clock.advance(100_000_000 if len(sleep_calls) == 1 else seconds * 1e9)
 
     backend = TimedBackend()
+    chunk = np.zeros((50, 7), np.float32)
+    chunk[:, 0] = np.arange(50, dtype=np.float32)
     controller = AutonomyController(
         backend=backend,
         frames=ReadyFrames(),
-        worker=FakeWorker(valid_result()),
+        worker=FakeWorker(result_with_chunk(chunk)),
         state_reader=lambda: np.zeros(7, np.float32),
         mode=RunMode.DRY_RUN,
         audit_root=tmp_path,
@@ -309,6 +362,28 @@ def test_overrun_resyncs_without_a_servoj_burst(tmp_path):
     assert len(backend.step_times_ns) == 3
     gaps = np.diff(backend.step_times_ns)
     assert np.all(gaps >= 20_000_000), gaps
+    assert [step[1][0] for step in backend.steps] == [1.0, 5.0, 6.0]
+
+
+def test_stall_past_the_entire_chunk_fails_closed(tmp_path):
+    clock = ManualClock()
+
+    def oversleep(_seconds):
+        clock.advance(1_000_000_000)
+
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=clock,
+        sleep=oversleep,
+    )
+    assert controller.run(max_ticks=3).startswith("stale_action_chunk:")
+    assert len(backend.steps) == 1
 
 
 def test_audit_start_failure_closes_worker_without_connecting(tmp_path):
@@ -338,9 +413,11 @@ if __name__ == "__main__":
         test_dry_run_records_would_send_without_gripper_write(path)
         test_sensor_expiry_disengages_without_dispatch(path)
         test_hold_is_watchdog_only_and_never_reissues_gripper(path)
+        test_safety_hold_does_not_falsify_policy_gripper_state(path)
         test_stale_inference_result_stops_before_dispatch(path)
         test_invalid_chunk_and_backend_rejection_fail_closed(path)
         test_manual_stop_and_runtime_limit_are_audited(path)
         test_overrun_resyncs_without_a_servoj_burst(path)
+        test_stall_past_the_entire_chunk_fails_closed(path)
         test_audit_start_failure_closes_worker_without_connecting(path)
     print("PASS autonomous controller")

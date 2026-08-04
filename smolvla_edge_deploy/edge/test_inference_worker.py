@@ -26,6 +26,24 @@ from smolvla_edge_deploy.edge.autonomy_types import (
 )
 
 
+def _snapshot_in_spawned_child(descriptor, start_event, result_queue):
+    """Verify that a separately spawned worker can attach and read one slot."""
+    mailbox = SharedObservationMailbox.attach(descriptor)
+    try:
+        if not start_event.wait(timeout=5):
+            raise RuntimeError("parent did not publish an observation")
+        sequence, request = mailbox.snapshot_after(0)
+        result_queue.put((
+            sequence,
+            int(request.observation.cam1.rgb[0, 0, 0]),
+            int(request.observation.cam2.rgb[0, 0, 0]),
+            request.observation.state.tolist(),
+            request.observation.observed_ns,
+        ))
+    finally:
+        mailbox.close()
+
+
 def test_replace_latest_discards_stale_request():
     manager, queue, _status = create_latest_mailboxes()
     try:
@@ -143,13 +161,75 @@ def test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
             ),
             requested_ns=104,
         )
-        assert mailbox.publish(request) == 1
+        assert mailbox.publish(request) is True
         sequence, restored = mailbox.snapshot_after(0)
         assert sequence == 1
         assert restored.observation.cam1.rgb[0, 0, 0] == 1
         assert restored.observation.cam2.rgb[0, 0, 0] == 2
         assert restored.observation.observed_ns == 103
         assert mailbox.snapshot_after(sequence) is None
+    finally:
+        mailbox.close()
+
+
+def test_shared_observation_mailbox_attaches_in_a_spawned_child():
+    context = worker_module.mp.get_context("spawn")
+    mailbox = SharedObservationMailbox.create(context)
+    start_event = context.Event()
+    result_queue = context.Queue()
+    process = context.Process(
+        target=_snapshot_in_spawned_child,
+        args=(mailbox.descriptor, start_event, result_queue),
+    )
+    try:
+        process.start()
+        cam1 = np.full((480, 640, 3), 3, dtype=np.uint8)
+        cam2 = np.full((480, 640, 3), 4, dtype=np.uint8)
+        request = InferenceRequest(
+            observation=Observation(
+                CameraFrame(cam1, 201),
+                CameraFrame(cam2, 202),
+                np.arange(7, dtype=np.float32),
+                observed_ns=203,
+            ),
+            requested_ns=204,
+        )
+        assert mailbox.publish(request) is True
+        start_event.set()
+        sequence, first, second, state, observed_ns = result_queue.get(timeout=5)
+        assert (sequence, first, second, state, observed_ns) == (
+            1, 3, 4, list(range(7)), 203
+        )
+        process.join(timeout=5)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=1)
+        result_queue.close()
+        result_queue.join_thread()
+        mailbox.close()
+
+
+def test_shared_observation_mailbox_drops_a_busy_publish_without_blocking():
+    context = worker_module.mp.get_context("spawn")
+    mailbox = SharedObservationMailbox.create(context)
+    try:
+        zeros = np.zeros((480, 640, 3), dtype=np.uint8)
+        request = InferenceRequest(
+            observation=Observation(
+                CameraFrame(zeros, 1), CameraFrame(zeros, 1),
+                np.zeros(7, dtype=np.float32), observed_ns=1,
+            ),
+            requested_ns=1,
+        )
+        assert mailbox.descriptor.lock.acquire(False)
+        try:
+            started = time.monotonic()
+            assert mailbox.publish(request) is False
+            assert time.monotonic() - started < 0.1
+        finally:
+            mailbox.descriptor.lock.release()
     finally:
         mailbox.close()
 
@@ -195,6 +275,8 @@ if __name__ == "__main__":
     test_worker_handle_surfaces_child_startup_failure()
     test_worker_launch_inherits_cuda_libraries_before_spawn()
     test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
+    test_shared_observation_mailbox_attaches_in_a_spawned_child()
+    test_shared_observation_mailbox_drops_a_busy_publish_without_blocking()
     if args.models:
         test_cuda_worker_end_to_end(args.models)
     print("PASS inference worker lifecycle")

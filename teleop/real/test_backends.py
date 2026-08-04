@@ -188,9 +188,11 @@ check("rejected servoJ does not update gripper", b.gripper.commands == [])
 
 print("[8e] a safety-vetoed policy action does not update the gripper")
 b = new(fk=lambda q: 0.01); b.gripper = FakeGripper()
-ok, msg = b.step(START, 255.0)
+outcome = b.step(START, 255.0)
+ok, msg = outcome
 check("floor veto remains a hold", ok is True, msg)
 check("vetoed action does not update gripper", b.gripper.commands == [])
+check("vetoed action reports gripper not applied", outcome.gripper_applied is False)
 
 print("[8b] every engaged frame feeds the watchdog somehow")
 # The watchdog does not care whether the input is a servoJ or a kick, only

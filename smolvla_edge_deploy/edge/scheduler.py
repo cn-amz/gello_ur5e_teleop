@@ -49,11 +49,42 @@ class ActionChunkScheduler:
 
     def next_action(self):
         """Return one independent action copy or None when no plan remains."""
+        return self.next_action_at(None)
+
+    def next_action_at(self, dispatch_ns):
+        """Return an action timely at *dispatch_ns*, or fail if all expired.
+
+        A control-loop stall must not make the robot replay the plan's old
+        intermediate targets.  ``dispatch_ns`` fast-forwards to the first
+        action whose scheduled instant has not passed.  ``None`` retains the
+        simple sequential behavior useful to offline unit tests.
+        """
         if self._chunk is None or self._index is None or self._index >= self.chunk_size:
             return None
+        if dispatch_ns is not None:
+            earliest_index = max(0, math.ceil(
+                (int(dispatch_ns) - self._observed_ns) / self.control_dt_ns
+            ))
+            if earliest_index >= self.chunk_size:
+                self._deactivate()
+                raise StaleActionChunk(
+                    f"action chunk expired before dispatch at index "
+                    f"{earliest_index} of {self.chunk_size}"
+                )
+            self._index = max(self._index, earliest_index)
+            if self._index >= self.chunk_size:
+                self._deactivate()
+                return None
         action = self._chunk[self._index].copy()
         self._index += 1
+        if self._index >= self.chunk_size:
+            self._deactivate()
         return action
+
+    def _deactivate(self):
+        """Drop a consumed plan but retain its timestamp against old results."""
+        self._chunk = None
+        self._index = None
 
     def _validate_result(self, result):
         if not isinstance(result, InferenceResult):

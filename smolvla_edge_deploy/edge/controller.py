@@ -100,7 +100,8 @@ class AutonomyController:
                     start_ns = now_ns
                     self._write(audit, "state", state=self.state.value)
                 request = InferenceRequest(observation=observation, requested_ns=now_ns)
-                if self.worker.submit(request) and pending_since_ns is None:
+                self.worker.submit(request)
+                if pending_since_ns is None:
                     pending_since_ns = now_ns
                 result = self.worker.take_result()
                 if result is not None:
@@ -121,7 +122,10 @@ class AutonomyController:
                             latency_ns=latency_ns,
                             first_action_index=first_index,
                         )
-                action = self.scheduler.next_action()
+                try:
+                    action = self.scheduler.next_action_at(now_ns)
+                except StaleActionChunk as exc:
+                    raise StopRun(f"stale_action_chunk: {exc}") from exc
                 if action is None:
                     if pending_since_ns is not None and now_ns - pending_since_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
@@ -169,7 +173,14 @@ class AutonomyController:
     def _dispatch(self, audit, action):
         joints = np.asarray(action[:6], dtype=np.float64)
         gripper_ctrl = float(np.clip(action[6], 0.0, 1.0) * 255.0)
-        ok, message = self.backend.step(joints, gripper_ctrl)
+        outcome = self.backend.step(joints, gripper_ctrl)
+        ok, message = outcome
+        # Existing third-party test backends may still return a two-tuple.
+        # Treat an unknown outcome conservatively: only an explicit normal
+        # success is allowed to advance policy gripper state.
+        gripper_applied = bool(
+            getattr(outcome, "gripper_applied", ok and message == "ok")
+        )
         self._write(
             audit,
             "dispatch",
@@ -179,11 +190,12 @@ class AutonomyController:
             would_send=self.mode is RunMode.DRY_RUN,
             backend_ok=bool(ok),
             message=message,
+            gripper_applied=gripper_applied,
         )
         if not ok:
             raise StopRun(f"backend_rejected: {message}")
         update_gripper = getattr(self.state_reader, "set_gripper_closedness", None)
-        if callable(update_gripper):
+        if gripper_applied and callable(update_gripper):
             update_gripper(gripper_ctrl / 255.0)
 
     def _hold(self, audit, state):
