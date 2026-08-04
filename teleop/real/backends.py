@@ -34,9 +34,10 @@ class BackendStepResult:
 
     ``ok`` only says that the command stream may continue: a safety-filter
     hold is therefore ``ok=True``.  ``gripper_applied`` says whether this
-    specific command actually wrote the physical (or simulated) gripper and
-    is what policy-state feedback must use.  Iteration preserves the legacy
-    ``ok, message = backend.step(...)`` call sites.
+    target has an acknowledged physical (or immediate simulated) write that
+    has not previously been reported, and is what policy-state feedback must
+    use.  Iteration preserves the legacy ``ok, message = backend.step(...)``
+    call sites.
     """
 
     ok: bool
@@ -202,6 +203,7 @@ class RealBackend(TeleopBackend):
         self._last_step_time = None
         self._last_health_check = 0.0
         self._last_gripper_ctrl = None
+        self._last_gripper_applied_ctrl = None
         self.engaged = False
 
     def connect(self):
@@ -292,7 +294,11 @@ class RealBackend(TeleopBackend):
                     False, "RTDE watchdog keepalive failed",
                     gripper_permission="blocked")
 
-        if result.accepted:
+        gripper_ctrl = self._validated_gripper_ctrl(gripper_ctrl)
+        if gripper_ctrl is None:
+            gripper_permission = "blocked"
+            gripper_applied = False
+        elif result.accepted:
             gripper_permission = "normal"
             gripper_applied = self._apply_gripper(gripper_ctrl)
         elif result.allow_gripper_close:
@@ -322,25 +328,48 @@ class RealBackend(TeleopBackend):
         if self.robot is not None and not self.robot.keep_alive():
             return False
         if gripper_ctrl is not None:
-            self._apply_gripper(gripper_ctrl)
+            gripper_ctrl = self._validated_gripper_ctrl(gripper_ctrl)
+            if gripper_ctrl is not None:
+                self._apply_gripper(gripper_ctrl)
         return True
+
+    @staticmethod
+    def _validated_gripper_ctrl(gripper_ctrl):
+        value = np.asarray(gripper_ctrl)
+        if value.ndim != 0:
+            return None
+        try:
+            ctrl = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(ctrl):
+            return None
+        return float(np.clip(ctrl, 0.0, 255.0))
 
     def _apply_gripper(self, gripper_ctrl):
         if self.gripper is None:
             return False
-        ctrl = float(np.clip(gripper_ctrl, 0.0, 255.0))
+        ctrl = gripper_ctrl
         if self._last_gripper_ctrl is None or \
                 abs(ctrl - self._last_gripper_ctrl) > 1.0:
             self._last_gripper_ctrl = ctrl
-            self.gripper.set_from_ctrl_255(ctrl)
+        ctrl = self._last_gripper_ctrl
+        acknowledged = bool(self.gripper.set_from_ctrl_255(ctrl))
+        if acknowledged and (self._last_gripper_applied_ctrl is None or
+                             abs(ctrl - self._last_gripper_applied_ctrl) > 1.0):
+            self._last_gripper_applied_ctrl = ctrl
             return True
         return False
 
     def _apply_gripper_close_only(self, gripper_ctrl):
-        ctrl = float(np.clip(gripper_ctrl, 0.0, 255.0))
+        ctrl = gripper_ctrl
         previous = 0.0 if self._last_gripper_ctrl is None else self._last_gripper_ctrl
-        if ctrl <= previous + 1.0:
+        if ctrl < previous:
             return False
+        if ctrl <= previous + 1.0:
+            if self._last_gripper_ctrl is None:
+                return False
+            return self._apply_gripper(previous)
         return self._apply_gripper(ctrl)
 
     def status_line(self):

@@ -169,8 +169,13 @@ check("watchdog kicked every hold frame", b.robot.kicks == 50,
 
 print("[8c] watchdog-only hold never changes the gripper")
 class FakeGripper:
-    def __init__(self): self.commands = []
-    def set_from_ctrl_255(self, ctrl): self.commands.append(ctrl)
+    def __init__(self):
+        self.commands = []
+        self.acknowledged_ctrl = None
+    def set_from_ctrl_255(self, ctrl):
+        if not self.commands or self.commands[-1] != ctrl:
+            self.commands.append(ctrl)
+        return self.acknowledged_ctrl == ctrl
 b = new(); b.gripper = FakeGripper()
 try:
     b.hold(START, None)
@@ -188,13 +193,21 @@ check("rejected servoJ does not update gripper", b.gripper.commands == [])
 
 print("[8e] a floor-vetoed action may close but never open the gripper")
 b = new(fk=lambda q: 0.01); b.gripper = FakeGripper()
-close = b.step(START, 255.0)
-ok, msg = close
+queued_close = b.step(START, 255.0)
+ok, msg = queued_close
 check("floor veto remains a hold", ok is True, msg)
 check("floor veto grants close-only permission",
-      close.gripper_permission == "close_only")
+      queued_close.gripper_permission == "close_only")
 check("floor veto applies a closing command", b.gripper.commands == [255.0])
-check("closing command is reported applied", close.gripper_applied is True)
+check("queued close is not reported applied",
+      queued_close.gripper_applied is False)
+
+b.gripper.acknowledged_ctrl = 255.0
+acknowledged_close = b.step(START, 255.0)
+check("acknowledged close is reported applied once",
+      acknowledged_close.gripper_applied is True)
+check("acknowledged close is not reported applied twice",
+      b.step(START, 255.0).gripper_applied is False)
 
 open_attempt = b.step(START, 0.0)
 check("floor veto remains close-only on a later action",
@@ -202,10 +215,33 @@ check("floor veto remains close-only on a later action",
 check("floor veto never opens a gripper", b.gripper.commands == [255.0])
 check("blocked opening is not reported applied", open_attempt.gripper_applied is False)
 
+failed_writer = new(fk=lambda q: 0.01); failed_writer.gripper = FakeGripper()
+for _ in range(3):
+    failed_write = failed_writer.step(START, 255.0)
+check("failed Modbus writes are never reported applied",
+      failed_write.gripper_applied is False)
+
+for ctrl_name, ctrl in (("NaN", np.nan), ("infinity", np.inf)):
+    for path_name, fk in (("normal", lambda q: 0.35),
+                          ("floor veto", lambda q: 0.01)):
+        b = new(fk=fk); b.gripper = FakeGripper()
+        invalid = b.step(START, ctrl)
+        check(f"{path_name} blocks {ctrl_name} gripper input",
+              invalid.gripper_permission == "blocked")
+        check(f"{path_name} does not apply {ctrl_name} gripper input",
+              invalid.gripper_applied is False and b.gripper.commands == [])
+
 b = new(); b.gripper = FakeGripper()
-invalid = b.step(np.full(6, np.nan), 255.0)
+non_scalar = b.step(START, np.array([255.0]))
+check("non-scalar gripper input is blocked",
+      non_scalar.gripper_permission == "blocked"
+      and non_scalar.gripper_applied is False
+      and b.gripper.commands == [])
+
+b = new(); b.gripper = FakeGripper()
+invalid_arm = b.step(np.full(6, np.nan), 255.0)
 check("invalid arm input keeps gripper blocked",
-      invalid.gripper_permission == "blocked")
+      invalid_arm.gripper_permission == "blocked")
 check("invalid arm input does not close gripper", b.gripper.commands == [])
 
 print("[8f] mirror retains the real backend's gripper permission")

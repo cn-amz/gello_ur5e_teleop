@@ -259,15 +259,16 @@ class DHGripper:
         return int(round((1.0 - frac_closed) * config.GRIPPER_POS_MAX))
 
     def set_position(self, position):
-        """Set the target position (0-1000) for the writer thread to send."""
+        """Queue a target and report whether the writer has acknowledged it."""
+        target = int(np.clip(position, config.GRIPPER_POS_MIN,
+                             config.GRIPPER_POS_MAX))
         with self._target_lock:
-            self._target_position = int(
-                np.clip(position, config.GRIPPER_POS_MIN,
-                        config.GRIPPER_POS_MAX))
+            self._target_position = target
+            return self._last_written == target
 
     def set_from_ctrl_255(self, ctrl):
-        """Set the target from a Robotiq-style 0-255 command."""
-        self.set_position(self.ctrl_255_to_position(ctrl))
+        """Queue a Robotiq-style target; return True after its Modbus ack."""
+        return self.set_position(self.ctrl_255_to_position(ctrl))
 
     def write_position_now(self, position):
         """Write a position synchronously, bypassing the writer thread."""
@@ -300,9 +301,11 @@ class DHGripper:
             while not self._stop_event.is_set():
                 with self._target_lock:
                     target = self._target_position
-                if target != self._last_written:
+                    last_written = self._last_written
+                if target != last_written:
                     if self.write_position_now(target):
-                        self._last_written = target
+                        with self._target_lock:
+                            self._last_written = target
                 self._stop_event.wait(period)
 
         self._thread = threading.Thread(target=loop, daemon=True,
@@ -402,6 +405,7 @@ def _selftest_offline():
     g = DHGripper.__new__(DHGripper)
     g._target_lock = threading.Lock()
     g._target_position = 0
+    g._last_written = None
     g.set_position(5000)
     check("above range clamps to 1000", g._target_position == 1000)
     g.set_position(-99)
@@ -411,6 +415,39 @@ def _selftest_offline():
     import inspect
     check("connect exposes configure=False for diagnostics",
           "configure" in inspect.signature(DHGripper.connect).parameters)
+
+    print("\n[A7] background-writer acknowledgement contract")
+    failed_write = threading.Event()
+    g = DHGripper()
+    g.set_from_ctrl_255(255.0)
+
+    def reject_position(_position):
+        failed_write.set()
+        return False
+
+    g.write_position_now = reject_position
+    g.start_thread(rate=1000.0)
+    attempted = failed_write.wait(timeout=0.2)
+    failed_ack = g.set_from_ctrl_255(255.0)
+    g.stop_thread()
+    check("background writer attempted the rejected write", attempted)
+    check("failed Modbus write is not acknowledged", failed_ack is False)
+
+    g = DHGripper()
+    g.set_from_ctrl_255(255.0)
+
+    def accept_position(_position):
+        return True
+
+    g.write_position_now = accept_position
+    g.start_thread(rate=1000.0)
+    deadline = time.time() + 0.2
+    acknowledged = False
+    while not acknowledged and time.time() < deadline:
+        acknowledged = g.set_from_ctrl_255(255.0)
+        time.sleep(0.001)
+    g.stop_thread()
+    check("successful Modbus write is acknowledged", acknowledged is True)
 
     return passed, failed
 

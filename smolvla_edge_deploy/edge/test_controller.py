@@ -424,9 +424,12 @@ def test_floor_veto_audits_close_only_gripper_dispatches(tmp_path):
     class FakeGripper:
         def __init__(self):
             self.commands = []
+            self.acknowledged_ctrl = None
 
         def set_from_ctrl_255(self, ctrl):
-            self.commands.append(ctrl)
+            if not self.commands or self.commands[-1] != ctrl:
+                self.commands.append(ctrl)
+            return self.acknowledged_ctrl == ctrl
 
     backend = RealBackend(
         dry_run=True, use_gripper=False, fk_check=lambda _q: 0.01
@@ -446,6 +449,12 @@ def test_floor_veto_audits_close_only_gripper_dispatches(tmp_path):
     audit = MemoryAudit()
     controller._dispatch(audit, np.concatenate((start, [1.0])).astype(np.float32))
     assert backend.gripper.commands == [255.0]
+    assert reader()[-1] == 0.0
+    assert audit.events[-1]["gripper_permission"] == "close_only"
+    assert audit.events[-1]["gripper_applied"] is False
+
+    backend.gripper.acknowledged_ctrl = 255.0
+    controller._dispatch(audit, np.concatenate((start, [1.0])).astype(np.float32))
     assert reader()[-1] == 1.0
     assert audit.events[-1]["gripper_permission"] == "close_only"
     assert audit.events[-1]["gripper_applied"] is True
