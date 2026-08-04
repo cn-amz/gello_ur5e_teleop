@@ -74,6 +74,8 @@ class AutonomyController:
         try:
             self._write(audit, "state", state=self.state.value)
             self.worker.raise_if_failed(timeout_s=10)
+            if self.stop_requested():
+                raise StopRun("operator_stop")
             self.backend.connect()
             connected = True
             self.state = RunState.WAITING

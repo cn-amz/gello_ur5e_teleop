@@ -34,6 +34,7 @@ class FakeBackend:
     def __init__(self, step_ok=True, step_message="ok"):
         self.steps = []
         self.holds = []
+        self.connect_calls = 0
         self.disengaged = False
         self.closed = False
         self.gripper_writes = 0
@@ -41,6 +42,7 @@ class FakeBackend:
         self.step_message = step_message
 
     def connect(self):
+        self.connect_calls += 1
         return True
 
     def get_current_joints(self):
@@ -243,7 +245,9 @@ def test_manual_stop_and_runtime_limit_are_audited(tmp_path):
         stop_requested=lambda: True,
     )
     assert manual.run() == "operator_stop"
-    assert manual_backend.disengaged is True
+    assert manual_backend.connect_calls == 0
+    assert manual_backend.disengaged is False
+    assert manual_backend.closed is True
     timeout = AutonomyController(
         backend=FakeBackend(),
         frames=ReadyFrames(),
