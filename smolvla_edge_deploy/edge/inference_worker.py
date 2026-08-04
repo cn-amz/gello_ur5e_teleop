@@ -115,7 +115,7 @@ class SharedObservationMailbox:
         return self._descriptor
 
     def publish(self, request):
-        """Copy a validated request into shared slots and return its sequence."""
+        """Copy a request if immediately available; return whether it was published."""
         if not isinstance(request, InferenceRequest):
             raise ValueError("request must be an InferenceRequest")
         observation = request.observation

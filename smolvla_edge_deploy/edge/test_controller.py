@@ -386,6 +386,81 @@ def test_stall_past_the_entire_chunk_fails_closed(tmp_path):
     assert len(backend.steps) == 1
 
 
+def test_dispatch_time_skips_rows_after_worker_stalls_mid_tick(tmp_path):
+    """The action index is measured at servo dispatch, not tick entry."""
+    clock = ManualClock()
+
+    class DelayedWorker(FakeWorker):
+        def take_result(self):
+            clock.advance(100_000_000)
+            return super().take_result()
+
+    chunk = np.zeros((50, 7), np.float32)
+    chunk[:, 0] = np.arange(50, dtype=np.float32)
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=DelayedWorker(result_with_chunk(chunk)),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=clock,
+        sleep=lambda _seconds: None,
+    )
+    assert controller.run(max_ticks=1) == "tick_limit"
+    assert backend.steps[0][1][0] == 5.0
+
+
+def test_dispatch_time_rejects_chunk_expired_by_worker_stall(tmp_path):
+    clock = ManualClock()
+
+    class DelayedWorker(FakeWorker):
+        def take_result(self):
+            clock.advance(1_000_000_000)
+            return super().take_result()
+
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=DelayedWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=clock,
+        sleep=lambda _seconds: None,
+        max_sensor_to_result_ns=2_000_000_000,
+    )
+    assert controller.run(max_ticks=1).startswith("stale_action_chunk:")
+    assert backend.steps == []
+
+
+def test_busy_observation_mailbox_still_times_out_inference(tmp_path):
+    clock = ManualClock()
+
+    class BusyWorker(FakeWorker):
+        def submit(self, request):
+            self.requests.append(request)
+            return False
+
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=BusyWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+        max_sensor_to_result_ns=300_000_000,
+    )
+    assert controller.run() == "inference_timeout"
+    assert backend.steps == []
+    assert len(backend.holds) >= 15
+
+
 def test_audit_start_failure_closes_worker_without_connecting(tmp_path):
     blocked_root = tmp_path / "not-a-directory"
     blocked_root.write_text("block audit directory creation")
@@ -419,5 +494,8 @@ if __name__ == "__main__":
         test_manual_stop_and_runtime_limit_are_audited(path)
         test_overrun_resyncs_without_a_servoj_burst(path)
         test_stall_past_the_entire_chunk_fails_closed(path)
+        test_dispatch_time_skips_rows_after_worker_stalls_mid_tick(path)
+        test_dispatch_time_rejects_chunk_expired_by_worker_stall(path)
+        test_busy_observation_mailbox_still_times_out_inference(path)
         test_audit_start_failure_closes_worker_without_connecting(path)
     print("PASS autonomous controller")

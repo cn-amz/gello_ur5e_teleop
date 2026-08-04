@@ -104,8 +104,12 @@ class AutonomyController:
                 if pending_since_ns is None:
                     pending_since_ns = now_ns
                 result = self.worker.take_result()
+                # Work submitted above can stall (or simply be descheduled)
+                # after the tick began.  Safety and action timing must use
+                # the instant immediately before selecting the servo target.
+                dispatch_ns = self.monotonic_ns()
                 if result is not None:
-                    latency_ns = now_ns - result.observed_ns
+                    latency_ns = dispatch_ns - result.observed_ns
                     if latency_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
                     try:
@@ -123,11 +127,11 @@ class AutonomyController:
                             first_action_index=first_index,
                         )
                 try:
-                    action = self.scheduler.next_action_at(now_ns)
+                    action = self.scheduler.next_action_at(dispatch_ns)
                 except StaleActionChunk as exc:
                     raise StopRun(f"stale_action_chunk: {exc}") from exc
                 if action is None:
-                    if pending_since_ns is not None and now_ns - pending_since_ns > self.max_sensor_to_result_ns:
+                    if pending_since_ns is not None and dispatch_ns - pending_since_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
                     self._hold(audit, state)
                 else:
