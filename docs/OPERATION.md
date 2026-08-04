@@ -192,7 +192,9 @@ python -m smolvla_edge_deploy.edge.autonomy \
 程序启动时，子进程会强制选择 `CUDAExecutionProvider`，并运行 ONNX 参考自测；没有 GPU、
 CUDA/cuDNN 加载失败或自测误差超限都会在连接机器人之前退出。每一份运行记录写到
 `autonomy_runs/run_*/events.jsonl`，dry-run 中的每个计划下发都标为
-`"would_send": true`。
+`"would_send": true`。控制器最多等待 10 秒让该子进程完成模型加载；在收到 `ready` 前不
+连接 RTDE。此阶段按 `Ctrl+C` 仍会立即以 `operator_stop` 安全退出，不应把 ONNX 初始化中的
+子进程中断误判为模型故障。
 
 只有在一次完整 dry-run 没有 `sensor_not_ready`、`inference_timeout` 或
 `backend_rejected` 后，确认以下事项才允许执行：

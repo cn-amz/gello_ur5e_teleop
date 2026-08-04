@@ -131,7 +131,7 @@ class FakeWorker:
         self.closed = False
 
     def raise_if_failed(self, timeout_s):
-        return None
+        return True
 
     def submit(self, request):
         self.requests.append(request)
@@ -143,6 +143,31 @@ class FakeWorker:
 
     def close(self):
         self.closed = True
+
+
+class PendingThenReadyWorker(FakeWorker):
+    """Model the CUDA child remaining alive while ONNX sessions initialize."""
+
+    def __init__(self, result=None, pending_checks=1):
+        super().__init__(result)
+        self.pending_checks = pending_checks
+        self.startup_checks = 0
+
+    def raise_if_failed(self, timeout_s):
+        self.startup_checks += 1
+        return self.startup_checks > self.pending_checks
+
+
+class InterruptedStartupWorker(FakeWorker):
+    """Model a CUDA child receiving terminal SIGINT during startup."""
+
+    def __init__(self):
+        super().__init__()
+        self.interrupted = False
+
+    def raise_if_failed(self, timeout_s):
+        self.interrupted = True
+        raise RuntimeError("inference worker startup failed: KeyboardInterrupt")
 
 
 class MemoryAudit:
@@ -194,6 +219,55 @@ def test_dry_run_records_would_send_without_gripper_write(tmp_path):
     dispatch = next(event for event in read_events(tmp_path) if event["event"] == "dispatch")
     assert dispatch["would_send"] is True
     assert dispatch["joint_target"] == [0.0] * 6
+
+
+def test_controller_waits_for_worker_ready_before_connecting(tmp_path):
+    """A live CUDA child still loading ONNX must block RTDE connection."""
+    worker = PendingThenReadyWorker(valid_result())
+
+    class StartupGatedBackend(FakeBackend):
+        def connect(self):
+            self.startup_checks_at_connect = worker.startup_checks
+            return super().connect()
+
+    backend = StartupGatedBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _: None,
+    )
+    assert controller.run(max_ticks=1) == "tick_limit"
+    assert worker.startup_checks == 2
+    assert backend.startup_checks_at_connect == 2
+
+
+def test_operator_stop_beats_worker_startup_interrupt(tmp_path):
+    """Ctrl+C during CUDA startup is an operator stop, not a worker fault."""
+    backend = FakeBackend()
+    worker = InterruptedStartupWorker()
+    audit_root = tmp_path / "operator_stop_startup"
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=audit_root,
+        stop_requested=lambda: worker.interrupted,
+    )
+    assert controller.run() == "operator_stop"
+    assert backend.connect_calls == 0
+    assert worker.closed is True
+    events = read_events(audit_root)
+    assert any(
+        event["event"] == "stop" and event["reason"] == "operator_stop"
+        for event in events
+    )
 
 
 def test_sensor_expiry_disengages_without_dispatch(tmp_path):
@@ -585,6 +659,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="smolvla-controller-") as root:
         path = Path(root)
         test_dry_run_records_would_send_without_gripper_write(path)
+        test_controller_waits_for_worker_ready_before_connecting(path)
+        test_operator_stop_beats_worker_startup_interrupt(path)
         test_sensor_expiry_disengages_without_dispatch(path)
         test_waits_for_a_fresh_camera_pair_before_arming(path)
         test_startup_sensor_wait_times_out_without_arming(path)

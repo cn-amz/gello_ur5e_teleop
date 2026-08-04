@@ -12,6 +12,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from smolvla_edge_deploy.edge.inference_worker import (
+    InferenceWorkerHandle,
     SharedObservationMailbox,
     create_latest_mailboxes,
     replace_latest,
@@ -65,6 +66,28 @@ def test_worker_handle_surfaces_child_startup_failure():
             raise AssertionError("missing model directory must fail worker startup")
     finally:
         handle.close()
+
+
+def test_worker_handle_reports_live_startup_as_pending():
+    """A still-alive child with no status yet is not an error condition."""
+    class EmptyStatus:
+        def get(self, timeout):
+            raise worker_module.stdlib_queue.Empty
+
+    class LiveProcess:
+        def is_alive(self):
+            return True
+
+    handle = InferenceWorkerHandle(
+        context=None,
+        manager=None,
+        process=LiveProcess(),
+        observations=None,
+        results=None,
+        status=EmptyStatus(),
+        stop_event=None,
+    )
+    assert handle.raise_if_failed(timeout_s=0.001) is False
 
 
 def test_worker_launch_inherits_cuda_libraries_before_spawn():
@@ -273,6 +296,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     test_replace_latest_discards_stale_request()
     test_worker_handle_surfaces_child_startup_failure()
+    test_worker_handle_reports_live_startup_as_pending()
     test_worker_launch_inherits_cuda_libraries_before_spawn()
     test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
     test_shared_observation_mailbox_attaches_in_a_spawned_child()

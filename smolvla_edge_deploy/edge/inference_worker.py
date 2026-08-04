@@ -288,19 +288,21 @@ class InferenceWorkerHandle:
         return take_latest(self._results)
 
     def raise_if_failed(self, timeout_s):
+        """Return ready status, or raise when the child has actually failed."""
         if self._ready:
-            return
+            return True
         try:
             kind, payload = self._status.get(timeout=timeout_s)
-        except stdlib_queue.Empty as exc:
+        except stdlib_queue.Empty:
             if not self._process.is_alive():
-                raise RuntimeError("inference worker exited without startup status") from exc
-            raise RuntimeError("inference worker did not become ready in time") from exc
+                raise RuntimeError("inference worker exited without startup status")
+            return False
         if kind == "error":
             raise RuntimeError(f"inference worker startup failed:\n{payload}")
         if kind != "ready":
             raise RuntimeError(f"inference worker returned unknown status {kind!r}")
         self._ready = True
+        return True
 
     def _check_status(self):
         try:

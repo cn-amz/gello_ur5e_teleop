@@ -44,6 +44,8 @@ class AutonomyController:
         max_sensor_to_result_ns=300_000_000,
         max_runtime_ns=60_000_000_000,
         startup_sensor_timeout_ns=2_000_000_000,
+        worker_startup_timeout_ns=10_000_000_000,
+        worker_startup_poll_ns=50_000_000,
         stop_requested=lambda: False,
     ):
         self.backend = backend
@@ -58,6 +60,8 @@ class AutonomyController:
         self.max_sensor_to_result_ns = int(max_sensor_to_result_ns)
         self.max_runtime_ns = int(max_runtime_ns)
         self.startup_sensor_timeout_ns = int(startup_sensor_timeout_ns)
+        self.worker_startup_timeout_ns = int(worker_startup_timeout_ns)
+        self.worker_startup_poll_ns = int(worker_startup_poll_ns)
         self.stop_requested = stop_requested
         self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
         self.state = RunState.INIT
@@ -78,9 +82,22 @@ class AutonomyController:
             audit.start()
             audit_started = True
             self._write(audit, "state", state=self.state.value)
-            self.worker.raise_if_failed(timeout_s=10)
-            if self.stop_requested():
-                raise StopRun("operator_stop")
+            worker_startup_deadline_ns = (
+                self.monotonic_ns() + self.worker_startup_timeout_ns
+            )
+            while True:
+                if self.stop_requested():
+                    raise StopRun("operator_stop")
+                remaining_ns = worker_startup_deadline_ns - self.monotonic_ns()
+                if remaining_ns <= 0:
+                    raise StopRun("inference_startup_timeout")
+                if self.worker.raise_if_failed(
+                    timeout_s=min(
+                        self.worker_startup_poll_ns / 1_000_000_000,
+                        remaining_ns / 1_000_000_000,
+                    )
+                ):
+                    break
             self.backend.connect()
             connected = True
             self.state = RunState.WAITING
@@ -178,7 +195,10 @@ class AutonomyController:
             if audit_started:
                 self._write(audit, "stop", reason=reason)
         except Exception as exc:
-            reason = f"controller_error: {type(exc).__name__}"
+            if self.stop_requested():
+                reason = "operator_stop"
+            else:
+                reason = f"controller_error: {type(exc).__name__}"
             if audit_started:
                 self._write(audit, "stop", reason=reason, detail=str(exc))
         finally:
