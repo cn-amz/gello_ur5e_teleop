@@ -1,0 +1,362 @@
+"""Spawned CUDA inference worker with latest-only IPC mailboxes."""
+
+from dataclasses import dataclass
+import multiprocessing as mp
+from multiprocessing import shared_memory
+import os
+from pathlib import Path
+import queue as stdlib_queue
+import threading
+import time
+import traceback
+
+import numpy as np
+
+from .autonomy_types import CameraFrame, InferenceRequest, InferenceResult, Observation
+from .environment import cuda_child_environment, temporary_environment
+
+
+_CHILD_LAUNCH_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class SharedObservationDescriptor:
+    """Spawn-safe names and synchronization primitives for one RGB pair."""
+
+    cam1_name: str
+    cam2_name: str
+    state_name: str
+    lock: object
+    sequence: object
+    cam1_captured_ns: object
+    cam2_captured_ns: object
+    observed_ns: object
+    requested_ns: object
+
+
+class SharedObservationMailbox:
+    """Latest-only full-frame mailbox with bounded parent-side copy time.
+
+    Transferring a 1.8 MB RGB pair through ``Manager.Queue`` serializes it in
+    the 50 Hz control process.  Instead, the parent copies each latest pair
+    into shared memory only when its lock is immediately available; otherwise
+    it drops that already-stale observation.  The CUDA child copies one
+    coherent snapshot when it becomes free.  IPC itself is only a shared
+    sequence number, never image payloads.
+    """
+
+    CAMERA_SHAPE = (480, 640, 3)
+    STATE_SHAPE = (7,)
+
+    def __init__(
+        self,
+        cam1_block,
+        cam2_block,
+        state_block,
+        descriptor,
+        *,
+        owner,
+    ):
+        self._blocks = (cam1_block, cam2_block, state_block)
+        self._descriptor = descriptor
+        self._owner = owner
+        self._closed = False
+        self._cam1 = np.ndarray(self.CAMERA_SHAPE, dtype=np.uint8,
+                                buffer=cam1_block.buf)
+        self._cam2 = np.ndarray(self.CAMERA_SHAPE, dtype=np.uint8,
+                                buffer=cam2_block.buf)
+        self._state = np.ndarray(self.STATE_SHAPE, dtype=np.float32,
+                                 buffer=state_block.buf)
+
+    @classmethod
+    def create(cls, context):
+        cam_bytes = int(np.prod(cls.CAMERA_SHAPE, dtype=np.int64))
+        state_bytes = int(
+            np.prod(cls.STATE_SHAPE, dtype=np.int64)
+            * np.dtype(np.float32).itemsize
+        )
+        blocks = []
+        try:
+            blocks = [
+                shared_memory.SharedMemory(create=True, size=cam_bytes),
+                shared_memory.SharedMemory(create=True, size=cam_bytes),
+                shared_memory.SharedMemory(create=True, size=state_bytes),
+            ]
+            descriptor = SharedObservationDescriptor(
+                cam1_name=blocks[0].name,
+                cam2_name=blocks[1].name,
+                state_name=blocks[2].name,
+                lock=context.Lock(),
+                sequence=context.Value("q", 0),
+                cam1_captured_ns=context.Value("q", 0),
+                cam2_captured_ns=context.Value("q", 0),
+                observed_ns=context.Value("q", 0),
+                requested_ns=context.Value("q", 0),
+            )
+            return cls(*blocks, descriptor, owner=True)
+        except BaseException:
+            for block in blocks:
+                block.close()
+                block.unlink()
+            raise
+
+    @classmethod
+    def attach(cls, descriptor):
+        return cls(
+            shared_memory.SharedMemory(name=descriptor.cam1_name),
+            shared_memory.SharedMemory(name=descriptor.cam2_name),
+            shared_memory.SharedMemory(name=descriptor.state_name),
+            descriptor,
+            owner=False,
+        )
+
+    @property
+    def descriptor(self):
+        return self._descriptor
+
+    def publish(self, request):
+        """Copy a request if immediately available; return whether it was published."""
+        if not isinstance(request, InferenceRequest):
+            raise ValueError("request must be an InferenceRequest")
+        observation = request.observation
+        cam1 = np.asarray(observation.cam1.rgb)
+        cam2 = np.asarray(observation.cam2.rgb)
+        state = np.asarray(observation.state, dtype=np.float32)
+        if cam1.shape != self.CAMERA_SHAPE or cam2.shape != self.CAMERA_SHAPE:
+            raise ValueError(f"camera frames must have shape {self.CAMERA_SHAPE}")
+        if cam1.dtype != np.uint8 or cam2.dtype != np.uint8:
+            raise ValueError("camera frames must be uint8")
+        if state.shape != self.STATE_SHAPE or not np.all(np.isfinite(state)):
+            raise ValueError("state must be seven finite float values")
+        # The 50 Hz RTDE parent must never wait behind a CUDA child copying
+        # two RGB frames.  A later control tick will publish a newer frame.
+        if not self._descriptor.lock.acquire(False):
+            return False
+        try:
+            np.copyto(self._cam1, cam1)
+            np.copyto(self._cam2, cam2)
+            np.copyto(self._state, state)
+            self._descriptor.cam1_captured_ns.value = int(observation.cam1.captured_ns)
+            self._descriptor.cam2_captured_ns.value = int(observation.cam2.captured_ns)
+            self._descriptor.observed_ns.value = int(observation.observed_ns)
+            self._descriptor.requested_ns.value = int(request.requested_ns)
+            self._descriptor.sequence.value += 1
+            return True
+        finally:
+            self._descriptor.lock.release()
+
+    def snapshot_after(self, sequence):
+        """Return the newest coherent request newer than *sequence*, if any."""
+        with self._descriptor.lock:
+            newest = int(self._descriptor.sequence.value)
+            if newest <= sequence:
+                return None
+            cam1 = self._cam1.copy()
+            cam2 = self._cam2.copy()
+            state = self._state.copy()
+            cam1_captured_ns = int(self._descriptor.cam1_captured_ns.value)
+            cam2_captured_ns = int(self._descriptor.cam2_captured_ns.value)
+            observed_ns = int(self._descriptor.observed_ns.value)
+            requested_ns = int(self._descriptor.requested_ns.value)
+        return newest, InferenceRequest(
+            observation=Observation(
+                CameraFrame(cam1, cam1_captured_ns),
+                CameraFrame(cam2, cam2_captured_ns),
+                state,
+                observed_ns,
+            ),
+            requested_ns=requested_ns,
+        )
+
+    def close(self):
+        """Release mappings; only the creating parent unlinks shared blocks."""
+        if self._closed:
+            return
+        self._closed = True
+        del self._cam1, self._cam2, self._state
+        for block in self._blocks:
+            try:
+                block.close()
+            finally:
+                if self._owner:
+                    try:
+                        block.unlink()
+                    except FileNotFoundError:
+                        pass
+
+
+def replace_latest(mailbox, value):
+    """Put *value* without waiting; discard a queued older value if possible."""
+    try:
+        mailbox.put_nowait(value)
+        return True
+    except stdlib_queue.Full:
+        pass
+    try:
+        while True:
+            mailbox.get_nowait()
+    except stdlib_queue.Empty:
+        pass
+    try:
+        mailbox.put_nowait(value)
+        return True
+    except stdlib_queue.Full:
+        return False
+
+
+def take_latest(mailbox):
+    """Drain *mailbox* and return only its newest value, if any."""
+    latest = None
+    try:
+        while True:
+            latest = mailbox.get_nowait()
+    except stdlib_queue.Empty:
+        return latest
+
+
+def create_latest_mailboxes(context=None):
+    """Create small latest-only result/status queues for process IPC."""
+    context = context or mp.get_context("spawn")
+    manager = context.Manager()
+    return (
+        manager,
+        manager.Queue(maxsize=1),
+        manager.Queue(maxsize=2),
+    )
+
+
+def _worker_main(observation_descriptor, results, status, stop_event, models_dir):
+    observations = None
+    try:
+        observations = SharedObservationMailbox.attach(observation_descriptor)
+        from .runtime import SmolVLARuntime
+
+        runtime = SmolVLARuntime(models_dir, provider="cuda", verbose=False)
+        runtime.require_provider("CUDAExecutionProvider")
+        if not runtime.self_test():
+            raise RuntimeError("ONNX reference self-test failed")
+        status.put(("ready", None))
+        consumed_sequence = 0
+        while not stop_event.is_set():
+            snapshot = observations.snapshot_after(consumed_sequence)
+            if snapshot is None:
+                stop_event.wait(0.002)
+                continue
+            consumed_sequence, request = snapshot
+            started_ns = time.monotonic_ns()
+            chunk = runtime.compute_action_chunk(
+                request.observation.cam1.rgb,
+                request.observation.cam2.rgb,
+                request.observation.state,
+            )
+            replace_latest(
+                results,
+                InferenceResult(
+                    chunk=chunk,
+                    observed_ns=request.observation.observed_ns,
+                    started_ns=started_ns,
+                    finished_ns=time.monotonic_ns(),
+                ),
+            )
+    except BaseException:
+        status.put(("error", traceback.format_exc()))
+    finally:
+        if observations is not None:
+            observations.close()
+
+
+class InferenceWorkerHandle:
+    """Parent-only lifecycle and mailbox interface for one CUDA child."""
+
+    def __init__(self, context, manager, process, observations, results, status, stop_event):
+        self._context = context
+        self._manager = manager
+        self._process = process
+        self._observations = observations
+        self._results = results
+        self._status = status
+        self._stop_event = stop_event
+        self._ready = False
+
+    def submit(self, request):
+        if not isinstance(request, InferenceRequest):
+            raise ValueError("request must be an InferenceRequest")
+        return self._observations.publish(request)
+
+    def take_result(self):
+        self._check_status()
+        return take_latest(self._results)
+
+    def raise_if_failed(self, timeout_s):
+        """Return ready status, or raise when the child has actually failed."""
+        if self._ready:
+            return True
+        try:
+            kind, payload = self._status.get(timeout=timeout_s)
+        except stdlib_queue.Empty:
+            if not self._process.is_alive():
+                raise RuntimeError("inference worker exited without startup status")
+            return False
+        if kind == "error":
+            raise RuntimeError(f"inference worker startup failed:\n{payload}")
+        if kind != "ready":
+            raise RuntimeError(f"inference worker returned unknown status {kind!r}")
+        self._ready = True
+        return True
+
+    def _check_status(self):
+        try:
+            kind, payload = self._status.get_nowait()
+        except stdlib_queue.Empty:
+            if not self._process.is_alive() and not self._stop_event.is_set():
+                raise RuntimeError("inference worker exited unexpectedly")
+            return
+        if kind == "error":
+            raise RuntimeError(f"inference worker failed:\n{payload}")
+        if kind == "ready":
+            self._ready = True
+            return
+        raise RuntimeError(f"inference worker returned unknown status {kind!r}")
+
+    def close(self):
+        self._stop_event.set()
+        self._process.join(timeout=2.0)
+        if self._process.is_alive():
+            self._process.terminate()
+            self._process.join(timeout=1.0)
+        self._observations.close()
+        self._manager.shutdown()
+
+
+def start_inference_worker(models_dir: Path):
+    """Launch a latest-only CUDA worker without sharing controller objects."""
+    context = mp.get_context("spawn")
+    manager, results, status = create_latest_mailboxes(context)
+    observations = SharedObservationMailbox.create(context)
+    stop_event = context.Event()
+    process = context.Process(
+        target=_worker_main,
+        args=(
+            observations.descriptor,
+            results,
+            status,
+            stop_event,
+            str(Path(models_dir)),
+        ),
+        daemon=True,
+        name="smolvla-inference",
+    )
+    # The dynamic linker reads LD_LIBRARY_PATH while the spawned interpreter
+    # starts.  Setting it inside _worker_main is too late for ORT's CUDA
+    # provider, so pass it through the process environment at launch time.
+    try:
+        with _CHILD_LAUNCH_LOCK:
+            with temporary_environment(cuda_child_environment(os.environ)):
+                process.start()
+    except BaseException:
+        observations.close()
+        manager.shutdown()
+        raise
+    return InferenceWorkerHandle(
+        context, manager, process, observations, results, status, stop_event
+    )

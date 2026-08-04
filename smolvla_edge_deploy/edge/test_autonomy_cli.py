@@ -1,0 +1,109 @@
+"""No-hardware contracts for the SmolVLA autonomy command."""
+
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import sys
+
+import numpy as np
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from smolvla_edge_deploy.edge import autonomy
+from smolvla_edge_deploy.edge.controller import RunMode
+
+
+class FakeController:
+    def __init__(self, reason="operator_stop"):
+        self.reason = reason
+        self.ran = False
+
+    def run(self):
+        self.ran = True
+        return self.reason
+
+
+class FakeSession:
+    def __init__(self):
+        self.controller = FakeController()
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def test_cli_defaults_to_dry_run_and_disables_gripper(tmp_path):
+    observed = {}
+    session = FakeSession()
+
+    def fake_builder(**kwargs):
+        observed.update(kwargs)
+        return session
+
+    original = autonomy.build_controller
+    autonomy.build_controller = fake_builder
+    try:
+        assert autonomy.main(["--models", "models", "--log-dir", str(tmp_path)]) == 0
+    finally:
+        autonomy.build_controller = original
+    assert observed["models_dir"] == Path("models")
+    assert observed["mode"] is RunMode.DRY_RUN
+    assert observed["use_gripper"] is False
+    assert session.controller.ran is True
+    assert session.closed is True
+
+
+def test_execute_requires_fixed_task_confirmation():
+    with redirect_stderr(io.StringIO()):
+        try:
+            autonomy.main(["--models", "models", "--execute"])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("--execute was accepted without confirmation")
+
+
+def test_execute_enables_gripper_only_after_confirmation(tmp_path):
+    observed = {}
+    session = FakeSession()
+
+    def fake_builder(**kwargs):
+        observed.update(kwargs)
+        return session
+
+    original = autonomy.build_controller
+    autonomy.build_controller = fake_builder
+    try:
+        assert autonomy.main([
+            "--models", "models", "--log-dir", str(tmp_path), "--execute",
+            "--confirm-fixed-task",
+        ]) == 0
+    finally:
+        autonomy.build_controller = original
+    assert observed["mode"] is RunMode.EXECUTING
+    assert observed["use_gripper"] is True
+
+
+def test_robot_state_reader_tracks_last_commanded_gripper():
+    class Backend:
+        def get_current_joints(self):
+            return np.arange(6, dtype=np.float64)
+
+    reader = autonomy.RobotStateReader(Backend())
+    assert np.array_equal(reader(), np.array([0, 1, 2, 3, 4, 5, 0], np.float32))
+    reader.set_gripper_closedness(0.75)
+    assert reader()[-1] == np.float32(0.75)
+
+
+if __name__ == "__main__":
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="smolvla-autonomy-cli-") as root:
+        path = Path(root)
+        test_cli_defaults_to_dry_run_and_disables_gripper(path)
+        test_execute_requires_fixed_task_confirmation()
+        test_execute_enables_gripper_only_after_confirmation(path)
+    test_robot_state_reader_tracks_last_commanded_gripper()
+    print("PASS autonomous CLI")

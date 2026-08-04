@@ -76,6 +76,16 @@ class SmolVLARuntime:
         self.sess_g2 = self.ort.InferenceSession(str(self.models_dir / "g2_denoise.onnx"),
                                                  self.sess_opts, providers=p)
 
+    def require_provider(self, provider_name):
+        """Fail closed unless both ONNX graphs selected the requested provider."""
+        for graph_name, session in (("G1", self.sess_g1), ("G2", self.sess_g2)):
+            actual = session.get_providers()
+            if provider_name not in actual:
+                raise RuntimeError(
+                    f"required provider {provider_name} was not selected for "
+                    f"{graph_name}; got {actual}"
+                )
+
     def _load_trt(self, engines_dir):
         import tensorrt as trt
         import ctypes
@@ -182,7 +192,7 @@ class SmolVLARuntime:
               f"steps={self.NUM_STEPS} action_dim={self.ACTION_DIM}")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser()
     _HERE = Path(__file__).resolve().parent.parent  # package root (edge/..)
@@ -190,8 +200,10 @@ if __name__ == "__main__":
     ap.add_argument("--provider", default="cuda", choices=["cuda", "tensorrt", "trt", "cpu"])
     ap.add_argument("--engines", default=None)
     ap.add_argument("--run", action="store_true", help="print one action chunk")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     rt = SmolVLARuntime(args.models, provider=args.provider, engines_dir=args.engines)
+    if args.provider == "cuda":
+        rt.require_provider("CUDAExecutionProvider")
     ok = rt.self_test()
     if args.run and ok:
         img = np.random.rand(1, 3, 480, 640).astype(np.float32)
@@ -199,3 +211,8 @@ if __name__ == "__main__":
         act = rt.compute_action_chunk(img, img, st)
         print("[demo] action[0,:3] rad:", np.round(act[0, :3], 3).tolist(),
               " gripper[0]:", round(float(act[0, 6]), 3))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

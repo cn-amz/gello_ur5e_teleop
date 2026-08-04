@@ -1,0 +1,97 @@
+# SmolVLA 自主执行操作指南
+
+适用任务：固定场景中的“香蕉 → 白纸”。`cam1` 固定为腕部 D435i RGB，`cam2` 固定为
+外置 RGB；模型输出为 50×7 的关节目标，不能交换相机、改变物体布局或把输出改为末端位姿。
+
+本指南的顺序是：**先验证推理，再启动下发**。前一阶段通过后才进入后一阶段。
+两个命令不是两个常驻服务：推理自检结束后退出；下发命令会为本次会话自行创建隔离的 CUDA
+推理子进程。
+
+## 0. 一次性准备
+
+```bash
+conda activate smolvla_ur5e
+cd /home/kaly-guo/CodeSpcae/gello_teleop/.worktrees/smolvla-autonomy
+
+export SMOLVLA_MODELS=/home/kaly-guo/CodeSpcae/gello_teleop/smolvla_edge_deploy/onnx
+test -f "$SMOLVLA_MODELS/deploy_config.json"
+```
+
+执行前确认：香蕉、白纸和两台相机保持训练时的固定布局；UR5e 已上电、`RUNNING`、
+`NORMAL`、`Remote Control`；急停可立即触及；工作空间内没有人或障碍物。
+
+## 1. 先开推理：GPU/ONNX 自检
+
+此命令只加载本地 ONNX 权重并在 RTX 4060 上运行 warmup 与参考输出对比；**不打开相机，
+不连接 RTDE，也不发送任何机械臂或夹爪指令**。
+
+```bash
+python -m smolvla_edge_deploy.edge.runtime --models "$SMOLVLA_MODELS"
+```
+
+仅当命令以 0 退出，且出现以下两行后，才进入下一步：
+
+```text
+[runtime] warmup done
+[runtime] self_test PASS
+```
+
+出现 CPU fallback、`self_test` 失败或 CUDA provider 缺失时，停止操作并排查环境；不要启动
+下发程序。
+
+## 2. 再开下发：60 秒 dry-run
+
+dry-run 会启动它自己的推理子进程，打开 D435i 与外置相机，连接 UR5e dashboard/RTDE receive，
+并在内存中完成 50 Hz 的动作调度与安全过滤。它**不会创建 RTDE control interface，也不会写入
+机械臂或夹爪**。
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy --models "$SMOLVLA_MODELS"
+```
+
+不要用 `timeout` 包裹此命令，也不要在模型加载阶段提前按 `Ctrl+C`。等待它自然在 60 秒后以
+`runtime_timeout` 结束。`Ctrl+C` 是人工安全退出，会记为 `operator_stop`。
+
+启动门控顺序如下：
+
+1. CUDA 子进程最多有 10 秒完成模型加载和 ONNX 自检；未 ready 前不连接 RTDE。
+2. RTDE receive 建连后，最多等待 2 秒取得一对新鲜双相机帧；期间不 arm、不启动 watchdog、
+   不下发动作。
+3. 只有两相机帧龄 ≤100 ms、两相机时间差 ≤50 ms 后，才进入 `armed`。
+
+检查最近一次审计记录：
+
+```bash
+latest=$(ls -dt autonomy_runs/run_* | head -1)
+rg -n '"event": "(state|stop|inference_result)"|sensor_not_ready|inference_timeout|backend_rejected' \
+  "$latest/events.jsonl"
+```
+
+通过条件：最终原因为 `runtime_timeout`，且日志中没有 `sensor_not_ready`、
+`inference_timeout`、`backend_rejected` 或 `controller_error`。dry-run 的 dispatch 事件必须带有
+`"would_send": true`。
+
+## 3. 真机下发（仅在 dry-run 通过后）
+
+再次确认场景、急停和示教器状态后，显式给出两个开关：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" \
+  --execute --confirm-fixed-task
+```
+
+该命令会在通过与 dry-run 相同的启动门控后创建 RTDE control interface，并以 50 Hz 执行。模型
+每次输出 50 个未来关节目标（1 秒视界）；当前 4060 的单块推理约 220–240 ms，调度器会跳过已
+过期的前 11–12 点，通常执行约 10 个及时点后用最新动作块替换旧计划。每个实际目标仍经速度、
+加速度、关节限位、TCP 地面高度和机器人健康检查。
+
+任何异常立刻按 `Ctrl+C`；若有碰撞风险或姿态异常，优先使用实体急停。执行结束后先保存并检查
+`autonomy_runs/run_*/events.jsonl`，再决定是否重复执行。
+
+## 禁止事项
+
+- 不要跳过步骤 1 或步骤 2 直接使用 `--execute`。
+- 不要把 `cam1`/`cam2` 交换，也不要在未重新训练的情况下移动两台相机。
+- 不要手工调用 `servoJ` 或绕过 `RealBackend.step()` / `SafetyFilter`。
+- 不要提交 `smolvla_edge_deploy/onnx/` 权重或 `autonomy_runs/` 运行日志到 Git。

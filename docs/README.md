@@ -38,6 +38,8 @@ python teleop/gamepad_teleop.py
 | `CLAUDE.md` | 项目地图与架构 |
 | `TECHNICAL_REFERENCE.md` | 所有技术参数的单点真相源 |
 | `OPERATION.md` | 操作指南 |
+| `SMOLVLA_AUTONOMY_RUNBOOK.md` | SmolVLA 自主执行：先验证推理、再启动下发 |
+| `EXPERIMENTS/2026-08-04-smolvla-autonomy-dry-run.md` | SmolVLA 边缘端双相机/RTDE 60 秒 dry-run 实验记录 |
 | `QUICKSTART_REAL_DATA_COLLECTION.md` | 真机双相机采集的最短安全启动流程 |
 | `TROUBLESHOOTING.md` | 问题与解决记录 |
 | `HANDOVER.md` | 交接文档与 BC→PPO 路线图（仿真 pick-and-place） |
