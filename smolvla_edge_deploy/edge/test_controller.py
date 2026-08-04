@@ -272,6 +272,7 @@ def test_execute_startup_timeout_never_starts_control_or_moves(tmp_path):
     assert not hasattr(backend, "engaged_q")
     assert not hasattr(backend, "loop_started")
     assert backend.steps == []
+    assert backend.holds == []
     assert backend.disengaged is True
     assert backend.closed is True
     events = read_events(tmp_path)
