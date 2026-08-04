@@ -1,0 +1,182 @@
+"""Parent-process state machine for safe SmolVLA action dispatch."""
+
+from enum import Enum
+import time
+
+import numpy as np
+
+from .audit import JsonlAuditWriter
+from .autonomy_types import InferenceRequest, SensorNotReady
+from .scheduler import ActionChunkScheduler, InvalidActionChunk, StaleActionChunk
+
+
+class RunMode(str, Enum):
+    DRY_RUN = "dry_run"
+    EXECUTING = "executing"
+
+
+class RunState(str, Enum):
+    INIT = "init"
+    WAITING = "waiting"
+    ARMED = "armed"
+    STOPPED = "stopped"
+
+
+class StopRun(RuntimeError):
+    """Intentional fail-closed terminal condition."""
+
+
+class AutonomyController:
+    """Own RTDE lifecycle while inference remains in an isolated child."""
+
+    def __init__(
+        self,
+        *,
+        backend,
+        frames,
+        worker,
+        state_reader,
+        mode,
+        audit_root,
+        monotonic_ns=time.monotonic_ns,
+        sleep=time.sleep,
+        control_dt_ns=20_000_000,
+        max_sensor_to_result_ns=300_000_000,
+        max_runtime_ns=60_000_000_000,
+        stop_requested=lambda: False,
+    ):
+        self.backend = backend
+        self.frames = frames
+        self.worker = worker
+        self.state_reader = state_reader
+        self.mode = RunMode(mode)
+        self.audit_root = audit_root
+        self.monotonic_ns = monotonic_ns
+        self.sleep = sleep
+        self.control_dt_ns = int(control_dt_ns)
+        self.max_sensor_to_result_ns = int(max_sensor_to_result_ns)
+        self.max_runtime_ns = int(max_runtime_ns)
+        self.stop_requested = stop_requested
+        self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
+        self.state = RunState.INIT
+
+    def run(self, max_ticks=None):
+        """Run until a safety stop, user stop, timeout, or test tick limit."""
+        audit = JsonlAuditWriter(self.audit_root)
+        audit.start()
+        connected = False
+        reason = "unknown"
+        start_ns = None
+        pending_since_ns = None
+        tick = 0
+        next_deadline_ns = None
+        try:
+            self._write(audit, "state", state=self.state.value)
+            self.worker.raise_if_failed(timeout_s=10)
+            self.backend.connect()
+            connected = True
+            self.state = RunState.WAITING
+            self._write(audit, "state", state=self.state.value)
+            while True:
+                now_ns = self.monotonic_ns()
+                if self.stop_requested():
+                    raise StopRun("operator_stop")
+                if start_ns is not None and now_ns - start_ns >= self.max_runtime_ns:
+                    raise StopRun("runtime_timeout")
+                state = np.asarray(self.state_reader(), dtype=np.float32)
+                if state.shape != (7,) or not np.all(np.isfinite(state)):
+                    raise StopRun("invalid_state")
+                observation = self.frames.snapshot(state, now_ns)
+                if self.state is RunState.WAITING:
+                    self.backend.engage(state[:6])
+                    if self.mode is RunMode.EXECUTING:
+                        self.backend.start_loop()
+                    self.state = RunState.ARMED
+                    start_ns = now_ns
+                    self._write(audit, "state", state=self.state.value)
+                request = InferenceRequest(observation=observation, requested_ns=now_ns)
+                if self.worker.submit(request) and pending_since_ns is None:
+                    pending_since_ns = now_ns
+                result = self.worker.take_result()
+                if result is not None:
+                    latency_ns = now_ns - result.observed_ns
+                    if latency_ns > self.max_sensor_to_result_ns:
+                        raise StopRun("inference_timeout")
+                    try:
+                        first_index = self.scheduler.publish(result)
+                    except (InvalidActionChunk, StaleActionChunk) as exc:
+                        raise StopRun(f"invalid_action_chunk: {exc}") from exc
+                    if first_index is not None:
+                        pending_since_ns = None
+                        self._write(
+                            audit,
+                            "inference_result",
+                            observed_ns=result.observed_ns,
+                            finished_ns=result.finished_ns,
+                            latency_ns=latency_ns,
+                            first_action_index=first_index,
+                        )
+                action = self.scheduler.next_action()
+                if action is None:
+                    if pending_since_ns is not None and now_ns - pending_since_ns > self.max_sensor_to_result_ns:
+                        raise StopRun("inference_timeout")
+                    self.backend.hold(state[:6], 0.0)
+                    self._write(audit, "hold")
+                else:
+                    self._dispatch(audit, action)
+                tick += 1
+                if max_ticks is not None and tick >= max_ticks:
+                    raise StopRun("tick_limit")
+                if next_deadline_ns is None:
+                    next_deadline_ns = now_ns + self.control_dt_ns
+                else:
+                    next_deadline_ns += self.control_dt_ns
+                delay_ns = next_deadline_ns - self.monotonic_ns()
+                if delay_ns > 0:
+                    self.sleep(delay_ns / 1_000_000_000)
+        except SensorNotReady as exc:
+            reason = "sensor_not_ready"
+            self._write(audit, "stop", reason=reason, detail=str(exc))
+        except StopRun as exc:
+            reason = str(exc)
+            self._write(audit, "stop", reason=reason)
+        except Exception as exc:
+            reason = f"controller_error: {type(exc).__name__}"
+            self._write(audit, "stop", reason=reason, detail=str(exc))
+        finally:
+            self.state = RunState.STOPPED
+            if connected:
+                self.backend.disengage()
+            self.worker.close()
+            self.backend.close()
+            self._write(audit, "state", state=self.state.value, reason=reason)
+            audit.close()
+        return reason
+
+    def _dispatch(self, audit, action):
+        joints = np.asarray(action[:6], dtype=np.float64)
+        gripper_ctrl = float(np.clip(action[6], 0.0, 1.0) * 255.0)
+        ok, message = self.backend.step(joints, gripper_ctrl)
+        self._write(
+            audit,
+            "dispatch",
+            raw_action=np.asarray(action, dtype=np.float32).tolist(),
+            joint_target=joints.tolist(),
+            gripper_ctrl=gripper_ctrl,
+            would_send=self.mode is RunMode.DRY_RUN,
+            backend_ok=bool(ok),
+            message=message,
+        )
+        if not ok:
+            raise StopRun(f"backend_rejected: {message}")
+
+    def _write(self, audit, event, **payload):
+        audit.write(
+            {
+                "event": event,
+                "monotonic_ns": self.monotonic_ns(),
+                "mode": self.mode.value,
+                "would_send": self.mode is RunMode.DRY_RUN,
+                **payload,
+            }
+        )
