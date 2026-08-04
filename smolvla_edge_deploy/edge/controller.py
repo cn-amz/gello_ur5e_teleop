@@ -225,6 +225,9 @@ class AutonomyController:
         gripper_applied = bool(
             getattr(outcome, "gripper_applied", ok and message == "ok")
         )
+        gripper_permission = getattr(
+            outcome, "gripper_permission", "normal" if ok else "blocked"
+        )
         self._write(
             audit,
             "dispatch",
@@ -235,6 +238,7 @@ class AutonomyController:
             backend_ok=bool(ok),
             message=message,
             gripper_applied=gripper_applied,
+            gripper_permission=gripper_permission,
         )
         if not ok:
             raise StopRun(f"backend_rejected: {message}")

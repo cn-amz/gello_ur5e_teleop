@@ -404,8 +404,8 @@ def test_hold_is_watchdog_only_and_never_reissues_gripper(tmp_path):
     assert backend.holds[-1][1] is None
 
 
-def test_safety_hold_does_not_falsify_policy_gripper_state(tmp_path):
-    """A RealBackend-style filter veto must preserve the previous feedback."""
+def test_floor_veto_audits_close_only_gripper_dispatches(tmp_path):
+    """A floor veto may close once, but must never reopen the gripper."""
     start = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
 
     class FakeRobot:
@@ -445,9 +445,55 @@ def test_safety_hold_does_not_falsify_policy_gripper_state(tmp_path):
     )
     audit = MemoryAudit()
     controller._dispatch(audit, np.concatenate((start, [1.0])).astype(np.float32))
-    assert reader()[-1] == 0.0
-    assert backend.gripper.commands == []
+    assert backend.gripper.commands == [255.0]
+    assert reader()[-1] == 1.0
+    assert audit.events[-1]["gripper_permission"] == "close_only"
+    assert audit.events[-1]["gripper_applied"] is True
+
+    controller._dispatch(audit, np.concatenate((start, [0.0])).astype(np.float32))
+    assert backend.gripper.commands == [255.0]
+    assert reader()[-1] == 1.0
+    assert audit.events[-1]["gripper_permission"] == "close_only"
     assert audit.events[-1]["gripper_applied"] is False
+
+
+def test_generic_safety_hold_audits_blocked_gripper_permission(tmp_path):
+    """An invalid safety hold must keep policy gripper feedback unchanged."""
+    start = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
+
+    class FakeRobot:
+        def get_joint_positions(self):
+            return start.copy()
+
+        def servo_joints(self, _target):
+            return True
+
+        def keep_alive(self):
+            return True
+
+        def is_healthy(self):
+            return True, "ok"
+
+    backend = RealBackend(dry_run=True, use_gripper=False, fk_check=lambda _q: 1.0)
+    backend.robot = FakeRobot()
+    backend.engage(start)
+    reader = RobotStateReader(backend)
+    reader.set_gripper_closedness(1.0)
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=reader,
+        mode=RunMode.EXECUTING,
+        audit_root=tmp_path,
+    )
+    audit = MemoryAudit()
+    controller._dispatch(
+        audit, np.concatenate((np.full(6, np.nan), [0.0])).astype(np.float32)
+    )
+    assert audit.events[-1]["gripper_permission"] == "blocked"
+    assert audit.events[-1]["gripper_applied"] is False
+    assert reader()[-1] == 1.0
 
 
 def test_stale_inference_result_stops_before_dispatch(tmp_path):
@@ -697,7 +743,8 @@ if __name__ == "__main__":
         test_startup_sensor_wait_times_out_without_arming(path)
         test_execute_startup_timeout_never_starts_control_or_moves(path)
         test_hold_is_watchdog_only_and_never_reissues_gripper(path)
-        test_safety_hold_does_not_falsify_policy_gripper_state(path)
+        test_floor_veto_audits_close_only_gripper_dispatches(path)
+        test_generic_safety_hold_audits_blocked_gripper_permission(path)
         test_stale_inference_result_stops_before_dispatch(path)
         test_invalid_chunk_and_backend_rejection_fail_closed(path)
         test_manual_stop_and_runtime_limit_are_audited(path)
