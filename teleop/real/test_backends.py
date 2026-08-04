@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 
 import numpy as np
 
-from teleop.real.backends import RealBackend
+from teleop.real.backends import BackendStepResult, MirrorBackend, RealBackend
 from teleop.real import config as rc
 
 START = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
@@ -207,6 +207,29 @@ invalid = b.step(np.full(6, np.nan), 255.0)
 check("invalid arm input keeps gripper blocked",
       invalid.gripper_permission == "blocked")
 check("invalid arm input does not close gripper", b.gripper.commands == [])
+
+print("[8f] mirror retains the real backend's gripper permission")
+class FakeMirrorReal:
+    def __init__(self):
+        self.filter = type("Filter", (), {"prev_target": START.copy()})()
+    def step(self, joint_target, gripper_ctrl):
+        return BackendStepResult(True, "floor hold", True, "close_only")
+
+class FakeMirrorSim:
+    def __init__(self): self.steps = []
+    def step(self, joint_target, gripper_ctrl):
+        self.steps.append((joint_target.copy(), gripper_ctrl))
+
+mirror = MirrorBackend.__new__(MirrorBackend)
+mirror.real = FakeMirrorReal(); mirror.sim = FakeMirrorSim()
+mirrored = mirror.step(START, 255.0)
+check("mirror preserves close-only permission",
+      mirrored.gripper_permission == "close_only",
+      mirrored.gripper_permission)
+check("mirror shows the applied close command",
+      len(mirror.sim.steps) == 1 and
+      np.array_equal(mirror.sim.steps[0][0], START) and
+      mirror.sim.steps[0][1] == 255.0)
 
 print("[8b] every engaged frame feeds the watchdog somehow")
 # The watchdog does not care whether the input is a servoJ or a kick, only

@@ -435,7 +435,8 @@ class MirrorBackend(TeleopBackend):
         # request — that is the whole point of this mode.
         sent = self.real.filter.prev_target
         self.sim.step(sent, gripper_ctrl if gripper_applied else None)
-        return BackendStepResult(ok, msg, gripper_applied)
+        return BackendStepResult(
+            ok, msg, gripper_applied, outcome.gripper_permission)
 
     def hold(self, q, gripper_ctrl=None):
         ok = self.real.hold(q, gripper_ctrl)
