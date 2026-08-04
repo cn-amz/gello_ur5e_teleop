@@ -11,7 +11,7 @@
 
 ```bash
 conda activate smolvla_ur5e
-cd /home/kaly-guo/CodeSpcae/gello_teleop/.worktrees/smolvla-autonomy
+cd /home/kaly-guo/CodeSpcae/gello_teleop
 
 export SMOLVLA_MODELS=/home/kaly-guo/CodeSpcae/gello_teleop/smolvla_edge_deploy/onnx
 test -f "$SMOLVLA_MODELS/deploy_config.json"
