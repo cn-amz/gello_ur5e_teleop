@@ -163,6 +163,9 @@ servoJ 的目标**，MuJoCo 手臂和物理手臂不一致就说明真出了问�
 
 ## SmolVLA 固定任务自主执行
 
+完整的分阶段命令顺序见 [SmolVLA 自主执行操作指南](SMOLVLA_AUTONOMY_RUNBOOK.md)；本次硬件
+验证数据见 [60 秒 dry-run 实验记录](EXPERIMENTS/2026-08-04-smolvla-autonomy-dry-run.md)。
+
 `smolvla_edge_deploy/onnx/` 是本地模型部署目录（ONNX、归一化参数和配置），**不纳入
 Git 提交**。代码入口只接收该目录的路径。当前任务严格固定为“香蕉 → 白纸”；执行前不要
 改变香蕉、白纸、腕部相机或外置相机的位置。
