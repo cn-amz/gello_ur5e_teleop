@@ -253,6 +253,35 @@ def test_startup_sensor_wait_times_out_without_arming(tmp_path):
     assert backend.steps == []
 
 
+def test_execute_startup_timeout_never_starts_control_or_moves(tmp_path):
+    """The execute path must stay inert until its first fresh camera pair."""
+    clock = ManualClock()
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ExpiredFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.EXECUTING,
+        audit_root=tmp_path,
+        monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+        startup_sensor_timeout_ns=40_000_000,
+    )
+    assert controller.run() == "sensor_startup_timeout"
+    assert not hasattr(backend, "engaged_q")
+    assert not hasattr(backend, "loop_started")
+    assert backend.steps == []
+    assert backend.disengaged is True
+    assert backend.closed is True
+    events = read_events(tmp_path)
+    assert any(event["event"] == "sensor_wait" for event in events)
+    assert any(
+        event["event"] == "stop" and event["reason"] == "sensor_startup_timeout"
+        for event in events
+    )
+
+
 def test_hold_is_watchdog_only_and_never_reissues_gripper(tmp_path):
     """Only an accepted policy action may change the physical gripper."""
     backend = FakeBackend()
@@ -557,6 +586,7 @@ if __name__ == "__main__":
         test_sensor_expiry_disengages_without_dispatch(path)
         test_waits_for_a_fresh_camera_pair_before_arming(path)
         test_startup_sensor_wait_times_out_without_arming(path)
+        test_execute_startup_timeout_never_starts_control_or_moves(path)
         test_hold_is_watchdog_only_and_never_reissues_gripper(path)
         test_safety_hold_does_not_falsify_policy_gripper_state(path)
         test_stale_inference_result_stops_before_dispatch(path)
