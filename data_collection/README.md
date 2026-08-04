@@ -15,15 +15,15 @@ python -m teleop.real.reset_robot --execute
 conda activate smolvla_ur5e
 cd ~/CodeSpcae/gello_teleop
 python teleop/gello_teleop.py --target mirror \
-  --record-dir data \
+  --record-dir /media/kaly-guo/gello_data \
   --task pick_banana
 ```
 
-复位目标是与 GELLO 映射配对的六轴位置 `[-90°, -90°, -90°, -90°, +90°, 0°]`。复位脚本只使用受控 `moveJ`；若回 HOME 失败，夹爪不会张开。`--task` 是必填任务标签，只允许小写英文、数字和下划线，且必须以英文开头，例如 `pick_banana`。程序启动后会先打开相机，但只有 GELLO 与 UR5e 对齐并按下接入键（`mirror` 为 MuJoCo 窗口的 `Space`，`real` 为控制终端的 `Enter`）后才创建 `data/pick_banana/session_*/` 并开始保存。未接入、对齐被拒绝或初始化失败不会创建空目录；一次成功接入到 `Ctrl+C` 为一条完整示范。完成后 `Ctrl+C` 写入该条轨迹的 `summary.json`，复位并开始下一条。
+复位目标是与 GELLO 映射配对的六轴位置 `[-90°, -90°, -90°, -90°, +90°, 0°]`。复位脚本只使用受控 `moveJ`；若回 HOME 失败，夹爪不会张开。`--task` 是必填任务标签，只允许小写英文、数字和下划线，且必须以英文开头，例如 `pick_banana`。程序启动后会先打开相机，但只有 GELLO 与 UR5e 对齐并按下接入键（`mirror` 为 MuJoCo 窗口的 `Space`，`real` 为控制终端的 `Enter`）后才创建 `/media/kaly-guo/gello_data/pick_banana/session_*/` 并开始保存。未接入、对齐被拒绝或初始化失败不会创建空目录；一次成功接入到 `Ctrl+C` 为一条完整示范。完成后 `Ctrl+C` 写入该条轨迹的 `summary.json`，复位并开始下一条。
 
 `--record-dir` 必须搭配 `--target real` 或 `--target mirror`，并且必须给出 `--task`。若 D435i/`pyrealsense2` 未就绪，程序会明确失败；这避免产生“看似完整、实际缺相机”的示教。
 
-每次**成功接入**创建 `data/<task>/session_YYYYmmdd_HHMMSS/`：
+每次**成功接入**创建 `/media/kaly-guo/gello_data/<task>/session_YYYYmmdd_HHMMSS/`：
 
 ```text
 session.json             # 采集元数据、格式版本、相机内参与深度尺度
@@ -42,7 +42,7 @@ LeRobot v3.0 转换将以控制 tick 为动作主时钟，并按最近邻/最大
 完成一段无丢失的会话后，转换命令为：
 
 ```bash
-python data_collection/convert_to_lerobot.py data/pick_banana/session_YYYYmmdd_HHMMSS \
+python data_collection/convert_to_lerobot.py /media/kaly-guo/gello_data/pick_banana/session_YYYYmmdd_HHMMSS \
   --repo-id local/gello_ur5e --root datasets/gello_ur5e --task pick_banana
 ```
 

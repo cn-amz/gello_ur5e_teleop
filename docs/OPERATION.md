@@ -95,9 +95,9 @@ python teleop/gello_teleop.py --target mirror
 # L3 + 双相机预览：腕部 D435i + 外置 RGB 在一个独立 OpenCV 窗口显示
 python teleop/gello_teleop.py --target mirror --camera-preview
 
-# L3 + 双相机 + 录制：采集 RGB-D + 状态数据到 data/<task>/session_*/
+# L3 + 双相机 + 录制：采集 RGB-D + 状态数据到 /media/kaly-guo/gello_data/<task>/session_*/
 python teleop/gello_teleop.py --target mirror \
-    --record-dir data \
+    --record-dir /media/kaly-guo/gello_data \
     --camera-preview \
     --task pick_banana
 
@@ -129,7 +129,7 @@ servoJ 的目标**，MuJoCo 手臂和物理手臂不一致就说明真出了问�
 
 使用 `--record-dir` 时必须给出 `--task`；任务名只允许小写英文、数字和下划线，且必须
 以英文开头，例如 `pick_banana`。相机和可选预览会在 WAITING 阶段就绪，但不会创建
-`data/pick_banana/session_*` 或写入数据。只有第 3 步成功接入后才会创建 session 并开始
+`/media/kaly-guo/gello_data/pick_banana/session_*` 或写入数据。只有第 3 步成功接入后才会创建 session 并开始
 记录；未接入、对齐被拒绝或录制初始化失败均不会留下空会话。`Ctrl+C` 结束当前示范并写入
 `summary.json`。
 
