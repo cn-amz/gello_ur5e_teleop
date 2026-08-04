@@ -59,12 +59,11 @@ class AutonomyController:
         self.stop_requested = stop_requested
         self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
         self.state = RunState.INIT
-        self._last_gripper_ctrl = None
 
     def run(self, max_ticks=None):
         """Run until a safety stop, user stop, timeout, or test tick limit."""
-        audit = JsonlAuditWriter(self.audit_root)
-        audit.start()
+        audit = None
+        audit_started = False
         connected = False
         reason = "unknown"
         start_ns = None
@@ -72,6 +71,9 @@ class AutonomyController:
         tick = 0
         next_deadline_ns = None
         try:
+            audit = JsonlAuditWriter(self.audit_root)
+            audit.start()
+            audit_started = True
             self._write(audit, "state", state=self.state.value)
             self.worker.raise_if_failed(timeout_s=10)
             if self.stop_requested():
@@ -133,26 +135,35 @@ class AutonomyController:
                     next_deadline_ns = now_ns + self.control_dt_ns
                 else:
                     next_deadline_ns += self.control_dt_ns
-                delay_ns = next_deadline_ns - self.monotonic_ns()
-                if delay_ns > 0:
-                    self.sleep(delay_ns / 1_000_000_000)
+                finished_ns = self.monotonic_ns()
+                delay_ns = next_deadline_ns - finished_ns
+                if delay_ns <= 0:
+                    # Never catch up by issuing a servo burst.  Discard the
+                    # missed schedule and wait a full period from this tick.
+                    next_deadline_ns = finished_ns + self.control_dt_ns
+                    delay_ns = self.control_dt_ns
+                self.sleep(delay_ns / 1_000_000_000)
         except SensorNotReady as exc:
             reason = "sensor_not_ready"
-            self._write(audit, "stop", reason=reason, detail=str(exc))
+            if audit_started:
+                self._write(audit, "stop", reason=reason, detail=str(exc))
         except StopRun as exc:
             reason = str(exc)
-            self._write(audit, "stop", reason=reason)
+            if audit_started:
+                self._write(audit, "stop", reason=reason)
         except Exception as exc:
             reason = f"controller_error: {type(exc).__name__}"
-            self._write(audit, "stop", reason=reason, detail=str(exc))
+            if audit_started:
+                self._write(audit, "stop", reason=reason, detail=str(exc))
         finally:
             self.state = RunState.STOPPED
             if connected:
                 self.backend.disengage()
             self.worker.close()
             self.backend.close()
-            self._write(audit, "state", state=self.state.value, reason=reason)
-            audit.close()
+            if audit_started:
+                self._write(audit, "state", state=self.state.value, reason=reason)
+                audit.close()
         return reason
 
     def _dispatch(self, audit, action):
@@ -171,18 +182,16 @@ class AutonomyController:
         )
         if not ok:
             raise StopRun(f"backend_rejected: {message}")
-        self._last_gripper_ctrl = gripper_ctrl
         update_gripper = getattr(self.state_reader, "set_gripper_closedness", None)
         if callable(update_gripper):
             update_gripper(gripper_ctrl / 255.0)
 
     def _hold(self, audit, state):
-        """Keep RTDE alive without changing the last policy gripper command."""
-        gripper_ctrl = self._last_gripper_ctrl
-        if gripper_ctrl is None:
-            gripper_ctrl = float(np.clip(state[6], 0.0, 1.0) * 255.0)
-        self.backend.hold(state[:6], gripper_ctrl)
-        self._write(audit, "hold", gripper_ctrl=gripper_ctrl)
+        """Keep the watchdog alive; holds are never gripper commands."""
+        ok = self.backend.hold(state[:6], None)
+        self._write(audit, "hold", gripper_ctrl=None, backend_ok=ok is not False)
+        if ok is False:
+            raise StopRun("backend_rejected: watchdog keepalive failed")
 
     def _write(self, audit, event, **payload):
         audit.write(

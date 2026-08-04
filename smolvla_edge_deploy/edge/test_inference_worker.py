@@ -3,22 +3,31 @@
 from pathlib import Path
 import os
 import sys
+import time
+
+import numpy as np
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from smolvla_edge_deploy.edge.inference_worker import (
+    SharedObservationMailbox,
     create_latest_mailboxes,
     replace_latest,
     start_inference_worker,
     take_latest,
 )
 from smolvla_edge_deploy.edge import inference_worker as worker_module
+from smolvla_edge_deploy.edge.autonomy_types import (
+    CameraFrame,
+    InferenceRequest,
+    Observation,
+)
 
 
 def test_replace_latest_discards_stale_request():
-    manager, queue, _results, _status = create_latest_mailboxes()
+    manager, queue, _status = create_latest_mailboxes()
     try:
         replace_latest(queue, "old")
         replace_latest(queue, "new")
@@ -48,6 +57,27 @@ def test_worker_launch_inherits_cuda_libraries_before_spawn():
         def Queue(self, maxsize):
             return object()
 
+        def shutdown(self):
+            return None
+
+    class FakeLock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeValue:
+        def __init__(self, value):
+            self.value = value
+
+    class FakeEvent:
+        def set(self):
+            return None
+
+        def is_set(self):
+            return False
+
     class FakeProcess:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
@@ -55,12 +85,27 @@ def test_worker_launch_inherits_cuda_libraries_before_spawn():
         def start(self):
             observed["ld_library_path_at_start"] = os.environ.get("LD_LIBRARY_PATH")
 
+        def join(self, timeout):
+            return None
+
+        def is_alive(self):
+            return False
+
+        def terminate(self):
+            return None
+
     class FakeContext:
         def Manager(self):
             return FakeManager()
 
         def Event(self):
-            return object()
+            return FakeEvent()
+
+        def Lock(self):
+            return FakeLock()
+
+        def Value(self, _typecode, value):
+            return FakeValue(value)
 
         def Process(self, **kwargs):
             return FakeProcess(**kwargs)
@@ -72,17 +117,84 @@ def test_worker_launch_inherits_cuda_libraries_before_spawn():
     worker_module.cuda_child_environment = lambda _base: {
         "LD_LIBRARY_PATH": "/test/cublas:/test/cudnn"
     }
+    handle = None
     try:
-        worker_module.start_inference_worker(Path("models"))
+        handle = worker_module.start_inference_worker(Path("models"))
     finally:
         worker_module.mp.get_context = original_context
         worker_module.cuda_child_environment = original_environment
+    handle.close()
     assert observed["ld_library_path_at_start"] == "/test/cublas:/test/cudnn"
     assert os.environ.get("LD_LIBRARY_PATH") == original_ld_library_path
 
 
+def test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload():
+    context = worker_module.mp.get_context("spawn")
+    mailbox = SharedObservationMailbox.create(context)
+    try:
+        cam1 = np.full((480, 640, 3), 1, dtype=np.uint8)
+        cam2 = np.full((480, 640, 3), 2, dtype=np.uint8)
+        request = InferenceRequest(
+            observation=Observation(
+                CameraFrame(cam1, 101),
+                CameraFrame(cam2, 102),
+                np.arange(7, dtype=np.float32),
+                observed_ns=103,
+            ),
+            requested_ns=104,
+        )
+        assert mailbox.publish(request) == 1
+        sequence, restored = mailbox.snapshot_after(0)
+        assert sequence == 1
+        assert restored.observation.cam1.rgb[0, 0, 0] == 1
+        assert restored.observation.cam2.rgb[0, 0, 0] == 2
+        assert restored.observation.observed_ns == 103
+        assert mailbox.snapshot_after(sequence) is None
+    finally:
+        mailbox.close()
+
+
+def test_cuda_worker_end_to_end(models_dir):
+    """Optional hardware-free integration check using local ONNX weights."""
+    handle = start_inference_worker(models_dir)
+    try:
+        handle.raise_if_failed(timeout_s=30)
+        now_ns = time.monotonic_ns()
+        zeros = np.zeros((480, 640, 3), dtype=np.uint8)
+        handle.submit(InferenceRequest(
+            observation=Observation(
+                CameraFrame(zeros, now_ns),
+                CameraFrame(zeros, now_ns),
+                np.zeros(7, dtype=np.float32),
+                observed_ns=now_ns,
+            ),
+            requested_ns=now_ns,
+        ))
+        deadline = time.monotonic() + 15.0
+        result = None
+        while time.monotonic() < deadline:
+            result = handle.take_result()
+            if result is not None:
+                break
+            time.sleep(0.01)
+        assert result is not None, "CUDA worker produced no result within 15 seconds"
+        assert result.chunk.shape == (50, 7)
+        assert np.all(np.isfinite(result.chunk))
+    finally:
+        handle.close()
+
+
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--models", type=Path,
+                        help="run the optional local CUDA worker integration test")
+    args = parser.parse_args()
     test_replace_latest_discards_stale_request()
     test_worker_handle_surfaces_child_startup_failure()
     test_worker_launch_inherits_cuda_libraries_before_spawn()
+    test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
+    if args.models:
+        test_cuda_worker_end_to_end(args.models)
     print("PASS inference worker lifecycle")

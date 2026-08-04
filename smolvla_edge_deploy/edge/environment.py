@@ -19,8 +19,13 @@ def cuda_library_dirs(
 def cuda_child_environment(
     base: Mapping[str, str], conda_prefix: Path | None = None
 ) -> dict[str, str]:
-    """Copy *base* and prepend the local CUDA libraries for a child process."""
-    prefix = Path(conda_prefix or os.environ["CONDA_PREFIX"])
+    """Copy *base* and prepend the local CUDA libraries for a child process.
+
+    ``CONDA_PREFIX`` is normally supplied by ``conda activate``.  Falling back
+    to ``sys.prefix`` also supports launching with the environment's absolute
+    Python path, which is the interpreter the spawned child will use.
+    """
+    prefix = Path(conda_prefix or base.get("CONDA_PREFIX") or sys.prefix)
     cublas_dir, cudnn_dir = cuda_library_dirs(prefix, sys.version_info[:2])
     result = dict(base)
     inherited = result.get("LD_LIBRARY_PATH", "")

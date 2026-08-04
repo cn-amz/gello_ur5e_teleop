@@ -38,9 +38,11 @@ START = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
 class FakeRobot:
     def __init__(self):
         self.sent = []; self.stops = 0; self.healthy = True
-        self.kicks = 0; self.armed = False
+        self.kicks = 0; self.armed = False; self.servo_ok = True
     def get_joint_positions(self): return START.copy()
-    def servo_joints(self, q): self.sent.append(np.asarray(q).copy())
+    def servo_joints(self, q):
+        self.sent.append(np.asarray(q).copy())
+        return self.servo_ok
     def keep_alive(self):
         # Kicks before arming are silently dropped by the real driver, and a
         # fake that counted them would hide the ordering bug this models.
@@ -164,6 +166,31 @@ check("no servoJ during hold", len(b.robot.sent) == 0)
 # arm — both halves of this property have to hold at once.
 check("watchdog kicked every hold frame", b.robot.kicks == 50,
       f"{b.robot.kicks} kicks in 50 frames")
+
+print("[8c] watchdog-only hold never changes the gripper")
+class FakeGripper:
+    def __init__(self): self.commands = []
+    def set_from_ctrl_255(self, ctrl): self.commands.append(ctrl)
+b = new(); b.gripper = FakeGripper()
+try:
+    b.hold(START, None)
+    hold_without_gripper_raised = False
+except Exception:
+    hold_without_gripper_raised = True
+check("watchdog-only hold accepts None", not hold_without_gripper_raised)
+check("watchdog-only hold does not write gripper", b.gripper.commands == [])
+
+print("[8d] a rejected servoJ stops the autonomy command stream")
+b = new(); b.robot.servo_ok = False; b.gripper = FakeGripper()
+ok, msg = b.step(START, 255.0)
+check("step reports the servoJ rejection", ok is False, msg)
+check("rejected servoJ does not update gripper", b.gripper.commands == [])
+
+print("[8e] a safety-vetoed policy action does not update the gripper")
+b = new(fk=lambda q: 0.01); b.gripper = FakeGripper()
+ok, msg = b.step(START, 255.0)
+check("floor veto remains a hold", ok is True, msg)
+check("vetoed action does not update gripper", b.gripper.commands == [])
 
 print("[8b] every engaged frame feeds the watchdog somehow")
 # The watchdog does not care whether the input is a servoJ or a kick, only

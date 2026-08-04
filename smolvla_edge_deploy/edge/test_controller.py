@@ -30,6 +30,17 @@ class FakeClock:
         return value
 
 
+class ManualClock:
+    def __init__(self):
+        self.value = 0
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, elapsed_ns):
+        self.value += int(elapsed_ns)
+
+
 class FakeBackend:
     def __init__(self, step_ok=True, step_message="ok"):
         self.steps = []
@@ -59,7 +70,8 @@ class FakeBackend:
         return self.step_ok, self.step_message
 
     def hold(self, q, gripper_ctrl):
-        self.holds.append((np.asarray(q).copy(), float(gripper_ctrl)))
+        ctrl = None if gripper_ctrl is None else float(gripper_ctrl)
+        self.holds.append((np.asarray(q).copy(), ctrl))
 
     def disengage(self):
         self.disengaged = True
@@ -168,8 +180,8 @@ def test_sensor_expiry_disengages_without_dispatch(tmp_path):
     assert backend.disengaged is True
 
 
-def test_hold_preserves_last_commanded_gripper(tmp_path):
-    """A policy close must not be undone while waiting for the next chunk."""
+def test_hold_is_watchdog_only_and_never_reissues_gripper(tmp_path):
+    """Only an accepted policy action may change the physical gripper."""
     backend = FakeBackend()
     controller = AutonomyController(
         backend=backend,
@@ -181,7 +193,7 @@ def test_hold_preserves_last_commanded_gripper(tmp_path):
     )
     controller._dispatch(MemoryAudit(), np.array([0, 0, 0, 0, 0, 0, 1], np.float32))
     controller._hold(MemoryAudit(), np.zeros(7, np.float32))
-    assert backend.holds[-1][1] == 255.0
+    assert backend.holds[-1][1] is None
 
 
 def test_stale_inference_result_stops_before_dispatch(tmp_path):
@@ -262,6 +274,62 @@ def test_manual_stop_and_runtime_limit_are_audited(tmp_path):
     assert timeout.run() == "runtime_timeout"
 
 
+def test_overrun_resyncs_without_a_servoj_burst(tmp_path):
+    """A late scheduler tick must not catch up by emitting adjacent actions."""
+    clock = ManualClock()
+
+    class TimedBackend(FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self.step_times_ns = []
+
+        def step(self, joints, gripper_ctrl):
+            self.step_times_ns.append(clock.value)
+            return super().step(joints, gripper_ctrl)
+
+    sleep_calls = []
+
+    def oversleep(seconds):
+        sleep_calls.append(seconds)
+        # The first sleep wakes 100ms late; later sleeps honor their request.
+        clock.advance(100_000_000 if len(sleep_calls) == 1 else seconds * 1e9)
+
+    backend = TimedBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        monotonic_ns=clock,
+        sleep=oversleep,
+    )
+    assert controller.run(max_ticks=3) == "tick_limit"
+    assert len(backend.step_times_ns) == 3
+    gaps = np.diff(backend.step_times_ns)
+    assert np.all(gaps >= 20_000_000), gaps
+
+
+def test_audit_start_failure_closes_worker_without_connecting(tmp_path):
+    blocked_root = tmp_path / "not-a-directory"
+    blocked_root.write_text("block audit directory creation")
+    backend = FakeBackend()
+    worker = FakeWorker()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=blocked_root,
+    )
+    assert controller.run() == "controller_error: NotADirectoryError"
+    assert backend.connect_calls == 0
+    assert backend.closed is True
+    assert worker.closed is True
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -269,8 +337,10 @@ if __name__ == "__main__":
         path = Path(root)
         test_dry_run_records_would_send_without_gripper_write(path)
         test_sensor_expiry_disengages_without_dispatch(path)
-        test_hold_preserves_last_commanded_gripper(path)
+        test_hold_is_watchdog_only_and_never_reissues_gripper(path)
         test_stale_inference_result_stops_before_dispatch(path)
         test_invalid_chunk_and_backend_rejection_fail_closed(path)
         test_manual_stop_and_runtime_limit_are_audited(path)
+        test_overrun_resyncs_without_a_servoj_burst(path)
+        test_audit_start_failure_closes_worker_without_connecting(path)
     print("PASS autonomous controller")

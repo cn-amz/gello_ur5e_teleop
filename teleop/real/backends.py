@@ -67,8 +67,8 @@ class TeleopBackend:
         """
         raise NotImplementedError
 
-    def hold(self, q, gripper_ctrl):
-        """Keep the arm where it is (the WAITING phase)."""
+    def hold(self, q, gripper_ctrl=None):
+        """Keep the arm where it is; ``None`` is explicitly no gripper write."""
 
     def sync_view(self):
         """Refresh any visualisation. Called once per loop iteration."""
@@ -124,14 +124,16 @@ class SimBackend(TeleopBackend):
         self.sim.physics_step()
         return True, "ok"
 
-    def hold(self, q, gripper_ctrl):
+    def hold(self, q, gripper_ctrl=None):
         # MuJoCo position actuators default to ctrl=0, so the home pose has
         # to be re-asserted every frame or the arm sags. See
         # .agents/gello-teleop.md rule 4.
         for i, t in enumerate(q):
             self.sim.data.ctrl[self.sim.actuator_ids[i]] = t
-        self.sim.data.ctrl[self.sim.gripper_actuator_id] = float(gripper_ctrl)
+        if gripper_ctrl is not None:
+            self.sim.data.ctrl[self.sim.gripper_actuator_id] = float(gripper_ctrl)
         self.sim.physics_step()
+        return True
 
     def sync_view(self):
         if self.viewer is not None:
@@ -249,18 +251,21 @@ class RealBackend(TeleopBackend):
         if result.disengage:
             return False, result.reason
         if result.target is not None:
-            self.robot.servo_joints(result.target)
+            if not self.robot.servo_joints(result.target):
+                return False, "servoJ rejected by robot controller"
         else:
             # The filter withheld a target (stale input, a vetoed pose). That
             # is a hold, not a disconnect — but the watchdog cannot tell the
             # difference, so keep the script alive explicitly or a long hold
             # ends the session the same way a silent WAITING phase did.
-            self.robot.keep_alive()
+            if not self.robot.keep_alive():
+                return False, "RTDE watchdog keepalive failed"
 
-        self._apply_gripper(gripper_ctrl)
+        if result.accepted:
+            self._apply_gripper(gripper_ctrl)
         return True, result.reason if not result.accepted else "ok"
 
-    def hold(self, q, gripper_ctrl):
+    def hold(self, q, gripper_ctrl=None):
         # No *motion* command: with no servoJ stream the controller holds the
         # arm itself. Re-asserting a target here would be the one path that
         # could move the robot before the operator has engaged.
@@ -271,9 +276,11 @@ class RealBackend(TeleopBackend):
         # left every subsequent servoJ refused (1187/1187) and raised a
         # protective stop. kick_alive() carries no target, so it keeps the
         # script up without moving the arm.
-        if self.robot is not None:
-            self.robot.keep_alive()
-        self._apply_gripper(gripper_ctrl)
+        if self.robot is not None and not self.robot.keep_alive():
+            return False
+        if gripper_ctrl is not None:
+            self._apply_gripper(gripper_ctrl)
+        return True
 
     def _apply_gripper(self, gripper_ctrl):
         if self.gripper is None:
@@ -376,8 +383,8 @@ class MirrorBackend(TeleopBackend):
         self.sim.step(sent, gripper_ctrl)
         return ok, msg
 
-    def hold(self, q, gripper_ctrl):
-        self.real.hold(q, gripper_ctrl)
+    def hold(self, q, gripper_ctrl=None):
+        ok = self.real.hold(q, gripper_ctrl)
         # Show the robot's measured pose while waiting, so the operator can
         # see the alignment they are being asked to achieve.
         try:
@@ -385,6 +392,7 @@ class MirrorBackend(TeleopBackend):
         except Exception:
             measured = q
         self.sim.hold(measured, gripper_ctrl)
+        return ok
 
     def sync_view(self):
         self.sim.sync_view()
