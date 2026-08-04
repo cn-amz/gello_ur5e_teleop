@@ -44,6 +44,7 @@ class BackendStepResult:
     message: str
     gripper_applied: bool = False
     gripper_permission: str = "normal"
+    gripper_applied_ctrl: float | None = None
 
     def __iter__(self):
         yield self.ok
@@ -297,21 +298,22 @@ class RealBackend(TeleopBackend):
         gripper_ctrl = self._validated_gripper_ctrl(gripper_ctrl)
         if gripper_ctrl is None:
             gripper_permission = "blocked"
-            gripper_applied = False
+            gripper_applied_ctrl = None
         elif result.accepted:
             gripper_permission = "normal"
-            gripper_applied = self._apply_gripper(gripper_ctrl)
+            gripper_applied_ctrl = self._apply_gripper(gripper_ctrl)
         elif result.allow_gripper_close:
             gripper_permission = "close_only"
-            gripper_applied = self._apply_gripper_close_only(gripper_ctrl)
+            gripper_applied_ctrl = self._apply_gripper_close_only(gripper_ctrl)
         else:
             gripper_permission = "blocked"
-            gripper_applied = False
+            gripper_applied_ctrl = None
         return BackendStepResult(
             True,
             result.reason if not result.accepted else "ok",
-            gripper_applied,
-            gripper_permission,
+            gripper_applied=gripper_applied_ctrl is not None,
+            gripper_permission=gripper_permission,
+            gripper_applied_ctrl=gripper_applied_ctrl,
         )
 
     def hold(self, q, gripper_ctrl=None):
@@ -335,12 +337,12 @@ class RealBackend(TeleopBackend):
 
     @staticmethod
     def _validated_gripper_ctrl(gripper_ctrl):
-        value = np.asarray(gripper_ctrl)
-        if value.ndim != 0:
-            return None
         try:
+            value = np.asarray(gripper_ctrl)
+            if value.ndim != 0:
+                return None
             ctrl = float(value)
-        except (TypeError, ValueError):
+        except Exception:
             return None
         if not np.isfinite(ctrl):
             return None
@@ -348,7 +350,7 @@ class RealBackend(TeleopBackend):
 
     def _apply_gripper(self, gripper_ctrl):
         if self.gripper is None:
-            return False
+            return None
         ctrl = gripper_ctrl
         if self._last_gripper_ctrl is None or \
                 abs(ctrl - self._last_gripper_ctrl) > 1.0:
@@ -358,17 +360,17 @@ class RealBackend(TeleopBackend):
         if acknowledged and (self._last_gripper_applied_ctrl is None or
                              abs(ctrl - self._last_gripper_applied_ctrl) > 1.0):
             self._last_gripper_applied_ctrl = ctrl
-            return True
-        return False
+            return ctrl
+        return None
 
     def _apply_gripper_close_only(self, gripper_ctrl):
         ctrl = gripper_ctrl
         previous = 0.0 if self._last_gripper_ctrl is None else self._last_gripper_ctrl
         if ctrl < previous:
-            return False
+            return None
         if ctrl <= previous + 1.0:
             if self._last_gripper_ctrl is None:
-                return False
+                return None
             return self._apply_gripper(previous)
         return self._apply_gripper(ctrl)
 
@@ -460,12 +462,14 @@ class MirrorBackend(TeleopBackend):
         outcome = self.real.step(joint_target, gripper_ctrl)
         ok, msg = outcome
         gripper_applied = bool(getattr(outcome, "gripper_applied", ok and msg == "ok"))
+        gripper_applied_ctrl = getattr(outcome, "gripper_applied_ctrl", None)
         # Mirror what the filter actually passed to the robot, not the raw
         # request — that is the whole point of this mode.
         sent = self.real.filter.prev_target
-        self.sim.step(sent, gripper_ctrl if gripper_applied else None)
+        self.sim.step(sent, gripper_applied_ctrl if gripper_applied else None)
         return BackendStepResult(
-            ok, msg, gripper_applied, outcome.gripper_permission)
+            ok, msg, gripper_applied, outcome.gripper_permission,
+            gripper_applied_ctrl)
 
     def hold(self, q, gripper_ctrl=None):
         ok = self.real.hold(q, gripper_ctrl)

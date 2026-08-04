@@ -505,6 +505,59 @@ def test_generic_safety_hold_audits_blocked_gripper_permission(tmp_path):
     assert reader()[-1] == 1.0
 
 
+def test_dispatch_audits_confirmed_deadband_gripper_control(tmp_path):
+    """Policy feedback uses the acknowledged target, not the raw action."""
+    start = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
+
+    class FakeRobot:
+        def get_joint_positions(self):
+            return start.copy()
+
+        def servo_joints(self, _target):
+            return True
+
+        def keep_alive(self):
+            return True
+
+        def is_healthy(self):
+            return True, "ok"
+
+    class FakeGripper:
+        def __init__(self):
+            self.commands = []
+            self.acknowledged_ctrl = None
+
+        def set_from_ctrl_255(self, ctrl):
+            if not self.commands or self.commands[-1] != ctrl:
+                self.commands.append(ctrl)
+            return self.acknowledged_ctrl == ctrl
+
+    backend = RealBackend(
+        dry_run=True, use_gripper=False, fk_check=lambda _q: 0.35
+    )
+    backend.robot = FakeRobot()
+    backend.gripper = FakeGripper()
+    backend.engage(start)
+    reader = RobotStateReader(backend)
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=reader,
+        mode=RunMode.EXECUTING,
+        audit_root=tmp_path,
+    )
+    audit = MemoryAudit()
+    controller._dispatch(audit, np.concatenate((start, [1.0])))
+    backend.gripper.acknowledged_ctrl = 255.0
+    controller._dispatch(audit, np.concatenate((start, [254.5 / 255.0])))
+
+    event = audit.events[-1]
+    assert event["gripper_ctrl"] == 254.5
+    assert event["gripper_applied_ctrl"] == 255.0
+    assert reader()[-1] == 1.0
+
+
 def test_stale_inference_result_stops_before_dispatch(tmp_path):
     backend = FakeBackend()
     controller = AutonomyController(
@@ -753,6 +806,7 @@ if __name__ == "__main__":
         test_execute_startup_timeout_never_starts_control_or_moves(path)
         test_hold_is_watchdog_only_and_never_reissues_gripper(path)
         test_floor_veto_audits_close_only_gripper_dispatches(path)
+        test_dispatch_audits_confirmed_deadband_gripper_control(path)
         test_generic_safety_hold_audits_blocked_gripper_permission(path)
         test_stale_inference_result_stops_before_dispatch(path)
         test_invalid_chunk_and_backend_rejection_fail_closed(path)

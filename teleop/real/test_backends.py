@@ -221,6 +221,16 @@ for _ in range(3):
 check("failed Modbus writes are never reported applied",
       failed_write.gripper_applied is False)
 
+print("[8e1] acknowledged deadband commands name their effective control")
+b = new(); b.gripper = FakeGripper()
+check("unacknowledged gripper command is not applied",
+      b.step(START, 255.0).gripper_applied is False)
+b.gripper.acknowledged_ctrl = 255.0
+deadband_ack = b.step(START, 254.5)
+check("deadband acknowledgement is reported", deadband_ack.gripper_applied)
+check("deadband acknowledgement names effective control",
+      deadband_ack.gripper_applied_ctrl == 255.0)
+
 for ctrl_name, ctrl in (("NaN", np.nan), ("infinity", np.inf)):
     for path_name, fk in (("normal", lambda q: 0.35),
                           ("floor veto", lambda q: 0.01)):
@@ -238,6 +248,14 @@ check("non-scalar gripper input is blocked",
       and non_scalar.gripper_applied is False
       and b.gripper.commands == [])
 
+for path_name, fk in (("normal", lambda q: 0.35),
+                      ("floor veto", lambda q: 0.01)):
+    b = new(fk=fk); b.gripper = FakeGripper()
+    blocked = b.step(START, [[255.0], [255.0, 0.0]])
+    check(f"{path_name} blocks ragged gripper input",
+          blocked.gripper_permission == "blocked" and
+          blocked.gripper_applied is False and b.gripper.commands == [])
+
 b = new(); b.gripper = FakeGripper()
 invalid_arm = b.step(np.full(6, np.nan), 255.0)
 check("invalid arm input keeps gripper blocked",
@@ -249,7 +267,7 @@ class FakeMirrorReal:
     def __init__(self):
         self.filter = type("Filter", (), {"prev_target": START.copy()})()
     def step(self, joint_target, gripper_ctrl):
-        return BackendStepResult(True, "floor hold", True, "close_only")
+        return BackendStepResult(True, "floor hold", True, "close_only", 255.0)
 
 class FakeMirrorSim:
     def __init__(self): self.steps = []

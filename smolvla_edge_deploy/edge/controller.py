@@ -228,6 +228,9 @@ class AutonomyController:
         gripper_permission = getattr(
             outcome, "gripper_permission", "normal" if ok else "blocked"
         )
+        gripper_applied_ctrl = getattr(outcome, "gripper_applied_ctrl", None)
+        if gripper_applied and not hasattr(outcome, "gripper_applied_ctrl"):
+            gripper_applied_ctrl = gripper_ctrl
         self._write(
             audit,
             "dispatch",
@@ -239,12 +242,14 @@ class AutonomyController:
             message=message,
             gripper_applied=gripper_applied,
             gripper_permission=gripper_permission,
+            gripper_applied_ctrl=gripper_applied_ctrl,
         )
         if not ok:
             raise StopRun(f"backend_rejected: {message}")
         update_gripper = getattr(self.state_reader, "set_gripper_closedness", None)
-        if gripper_applied and callable(update_gripper):
-            update_gripper(gripper_ctrl / 255.0)
+        if (gripper_applied and gripper_applied_ctrl is not None and
+                callable(update_gripper)):
+            update_gripper(gripper_applied_ctrl / 255.0)
 
     def _hold(self, audit, state):
         """Keep the watchdog alive; holds are never gripper commands."""
