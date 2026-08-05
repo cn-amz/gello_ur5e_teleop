@@ -178,6 +178,48 @@ python -m smolvla_edge_deploy.edge.autonomy \
 任何异常立刻按 `Ctrl+C`；若有碰撞风险或姿态异常，优先使用实体急停。执行结束后先保存并检查
 `autonomy_runs/run_*/events.jsonl`，再决定是否重复执行。
 
+## 4. 闭环往复诊断（仅由操作员手动短时执行）
+
+仅当第 1、2 节通过后，才可在**相同初始姿态**下逐条运行以下三个短时真机试验。每次开始前确认
+急停可触及；任一异常立即按 `Ctrl+C`，有碰撞风险时优先实体急停。下面的命令不会自动执行，也不应
+由脚本、定时器或远程会话代为启动；操作员只在现场确认后手动运行一条，并在停止、归位和审计完成前
+不得开始下一条。
+
+随机基线（保留默认每次随机扩散噪声）：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" --execute --confirm-fixed-task
+```
+
+固定噪声（只改变扩散噪声，使用 seed 0）：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" --execute --confirm-fixed-task \
+  --fixed-diffusion-noise-seed 0
+```
+
+伺服保持（只改变下发模式；夹爪被禁用）：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" --execute --confirm-fixed-task \
+  --diagnostic-servo-hold
+```
+
+每次停止后，筛选该次日志的 `inference_result`、`dispatch` 和 `servo_hold_dispatch`：
+
+```bash
+latest=$(ls -dt autonomy_runs/run_* | head -1)
+rg -n '"event": "(inference_result|dispatch|servo_hold_dispatch)"' \
+  "$latest/events.jsonl"
+```
+
+判读：随机基线与固定噪声之间若往复明显减弱，优先怀疑采样随机性；两者均往复而保持模式稳定，优先
+怀疑动作块调度/下发闭环；保持模式仍异常则停止执行并检查机器人、传感器和安全链路。保持模式只能出现
+`servo_hold_dispatch`，不得把它的结果当作正常 `dispatch` 动作执行的证据。
+
 ## 禁止事项
 
 - 不要跳过步骤 1 或步骤 2 直接使用 `--execute`。

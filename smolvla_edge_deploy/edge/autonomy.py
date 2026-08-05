@@ -115,6 +115,8 @@ def build_parser():
                         help="stable V4L2 path for cam2 (the fixed external RGB camera)")
     parser.add_argument("--log-dir", type=Path, default=Path("autonomy_runs"),
                         help="directory where per-run JSONL audit logs are written")
+    parser.add_argument("--fixed-diffusion-noise-seed", type=int, default=None)
+    parser.add_argument("--diagnostic-servo-hold", action="store_true")
     return parser
 
 
@@ -164,6 +166,8 @@ def build_controller(
     use_gripper: bool,
     log_dir: Path,
     stop_requested: Callable[[], bool],
+    fixed_diffusion_noise_seed: int | None = None,
+    diagnostic_servo_hold: bool = False,
 ):
     """Construct camera, RTDE-safety, and CUDA-worker dependencies safely."""
     from data_collection import D435iStream, ExternalCameraStream
@@ -181,7 +185,9 @@ def build_controller(
         fk_check=build_tcp_height_checker(),
     )
     state_reader = RobotStateReader(backend)
-    worker = start_inference_worker(models_dir)
+    worker = start_inference_worker(
+        models_dir, fixed_diffusion_noise_seed=fixed_diffusion_noise_seed
+    )
     wrist_stream = None
     external_stream = None
     try:
@@ -211,6 +217,7 @@ def build_controller(
             mode=mode,
             audit_root=log_dir,
             stop_requested=stop_requested,
+            diagnostic_servo_hold=diagnostic_servo_hold,
         )
         return AutonomySession(controller, wrist_stream, external_stream)
     except BaseException:
@@ -256,9 +263,13 @@ def main(argv: Sequence[str] | None = None):
                 robot_ip=args.robot_ip,
                 external_camera=args.external_camera,
                 mode=mode,
-                use_gripper=(mode is RunMode.EXECUTING),
+                use_gripper=(
+                    mode is RunMode.EXECUTING and not args.diagnostic_servo_hold
+                ),
                 log_dir=args.log_dir,
                 stop_requested=operator_stop.is_set,
+                fixed_diffusion_noise_seed=args.fixed_diffusion_noise_seed,
+                diagnostic_servo_hold=args.diagnostic_servo_hold,
             )
             print(
                 f"[Autonomy] mode={mode.value}; cam1=wrist D435i, "

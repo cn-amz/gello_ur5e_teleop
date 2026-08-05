@@ -86,6 +86,23 @@ def test_execute_enables_gripper_only_after_confirmation(tmp_path):
     assert observed["use_gripper"] is True
 
 
+def test_cli_forwards_fixed_noise_and_servo_hold_without_enabling_gripper(tmp_path):
+    observed, session = {}, FakeSession()
+    original = autonomy.build_controller
+    autonomy.build_controller = lambda **kwargs: (observed.update(kwargs) or session)
+    try:
+        assert autonomy.main([
+            "--models", "models", "--log-dir", str(tmp_path), "--execute",
+            "--confirm-fixed-task", "--fixed-diffusion-noise-seed", "17",
+            "--diagnostic-servo-hold",
+        ]) == 0
+    finally:
+        autonomy.build_controller = original
+    assert observed["fixed_diffusion_noise_seed"] == 17
+    assert observed["diagnostic_servo_hold"] is True
+    assert observed["use_gripper"] is False
+
+
 def test_robot_state_reader_tracks_last_commanded_gripper():
     class Backend:
         def get_current_joints(self):
@@ -105,5 +122,6 @@ if __name__ == "__main__":
         test_cli_defaults_to_dry_run_and_disables_gripper(path)
         test_execute_requires_fixed_task_confirmation()
         test_execute_enables_gripper_only_after_confirmation(path)
+        test_cli_forwards_fixed_noise_and_servo_hold_without_enabling_gripper(path)
     test_robot_state_reader_tracks_last_commanded_gripper()
     print("PASS autonomous CLI")
