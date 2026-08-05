@@ -12,6 +12,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from smolvla_edge_deploy.edge.inference_worker import (
+    FixedDiffusionNoise,
     InferenceWorkerHandle,
     SharedObservationMailbox,
     create_latest_mailboxes,
@@ -23,6 +24,7 @@ from smolvla_edge_deploy.edge import inference_worker as worker_module
 from smolvla_edge_deploy.edge.autonomy_types import (
     CameraFrame,
     InferenceRequest,
+    InferenceResult,
     Observation,
 )
 
@@ -53,6 +55,40 @@ def test_replace_latest_discards_stale_request():
         assert take_latest(queue) == "new"
     finally:
         manager.shutdown()
+
+
+def test_fixed_diffusion_noise_reuses_one_float32_sample_per_worker():
+    source = FixedDiffusionNoise(seed=7, chunk=50, max_action_dim=32)
+    first = source.for_inference()
+    second = source.for_inference()
+    assert first is second
+    assert first.shape == (1, 50, 32)
+    assert first.dtype == np.float32
+    assert np.array_equal(first, FixedDiffusionNoise(7, 50, 32).for_inference())
+
+
+def test_fresh_diffusion_noise_source_preserves_runtime_default_sampling():
+    assert FixedDiffusionNoise(None, 50, 32).for_inference() is None
+
+
+def test_inference_result_preserves_request_input_provenance():
+    input_state = np.arange(7, dtype=np.float32)
+    result = InferenceResult(
+        chunk=np.zeros((50, 7), dtype=np.float32),
+        observed_ns=103,
+        started_ns=105,
+        finished_ns=106,
+        requested_ns=104,
+        cam1_captured_ns=101,
+        cam2_captured_ns=102,
+        input_state=input_state,
+        fixed_diffusion_noise_seed=7,
+    )
+    assert result.requested_ns == 104
+    assert result.cam1_captured_ns == 101
+    assert result.cam2_captured_ns == 102
+    assert np.array_equal(result.input_state, np.arange(7, dtype=np.float32))
+    assert result.fixed_diffusion_noise_seed == 7
 
 
 def test_worker_handle_surfaces_child_startup_failure():
@@ -295,6 +331,9 @@ if __name__ == "__main__":
                         help="run the optional local CUDA worker integration test")
     args = parser.parse_args()
     test_replace_latest_discards_stale_request()
+    test_fixed_diffusion_noise_reuses_one_float32_sample_per_worker()
+    test_fresh_diffusion_noise_source_preserves_runtime_default_sampling()
+    test_inference_result_preserves_request_input_provenance()
     test_worker_handle_surfaces_child_startup_failure()
     test_worker_handle_reports_live_startup_as_pending()
     test_worker_launch_inherits_cuda_libraries_before_spawn()

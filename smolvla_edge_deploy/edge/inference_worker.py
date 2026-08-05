@@ -19,6 +19,19 @@ from .environment import cuda_child_environment, temporary_environment
 _CHILD_LAUNCH_LOCK = threading.Lock()
 
 
+class FixedDiffusionNoise:
+    """One optional reproducible diffusion sample for a worker lifetime."""
+
+    def __init__(self, seed, chunk, max_action_dim):
+        self.seed = seed
+        self._noise = None if seed is None else np.random.default_rng(seed).standard_normal(
+            (1, chunk, max_action_dim), dtype=np.float32
+        )
+
+    def for_inference(self):
+        return self._noise
+
+
 @dataclass(frozen=True)
 class SharedObservationDescriptor:
     """Spawn-safe names and synchronization primitives for one RGB pair."""
@@ -225,7 +238,14 @@ def create_latest_mailboxes(context=None):
     )
 
 
-def _worker_main(observation_descriptor, results, status, stop_event, models_dir):
+def _worker_main(
+    observation_descriptor,
+    results,
+    status,
+    stop_event,
+    models_dir,
+    fixed_diffusion_noise_seed,
+):
     observations = None
     try:
         observations = SharedObservationMailbox.attach(observation_descriptor)
@@ -235,6 +255,9 @@ def _worker_main(observation_descriptor, results, status, stop_event, models_dir
         runtime.require_provider("CUDAExecutionProvider")
         if not runtime.self_test():
             raise RuntimeError("ONNX reference self-test failed")
+        noise_source = FixedDiffusionNoise(
+            fixed_diffusion_noise_seed, runtime.CHUNK, runtime.MAX_ACTION_DIM
+        )
         status.put(("ready", None))
         consumed_sequence = 0
         while not stop_event.is_set():
@@ -248,6 +271,7 @@ def _worker_main(observation_descriptor, results, status, stop_event, models_dir
                 request.observation.cam1.rgb,
                 request.observation.cam2.rgb,
                 request.observation.state,
+                noise=noise_source.for_inference(),
             )
             replace_latest(
                 results,
@@ -256,6 +280,11 @@ def _worker_main(observation_descriptor, results, status, stop_event, models_dir
                     observed_ns=request.observation.observed_ns,
                     started_ns=started_ns,
                     finished_ns=time.monotonic_ns(),
+                    requested_ns=request.requested_ns,
+                    cam1_captured_ns=request.observation.cam1.captured_ns,
+                    cam2_captured_ns=request.observation.cam2.captured_ns,
+                    input_state=request.observation.state.copy(),
+                    fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
                 ),
             )
     except BaseException:
@@ -328,7 +357,9 @@ class InferenceWorkerHandle:
         self._manager.shutdown()
 
 
-def start_inference_worker(models_dir: Path):
+def start_inference_worker(
+    models_dir: Path, fixed_diffusion_noise_seed: int | None = None
+):
     """Launch a latest-only CUDA worker without sharing controller objects."""
     context = mp.get_context("spawn")
     manager, results, status = create_latest_mailboxes(context)
@@ -342,6 +373,7 @@ def start_inference_worker(models_dir: Path):
             status,
             stop_event,
             str(Path(models_dir)),
+            fixed_diffusion_noise_seed,
         ),
         daemon=True,
         name="smolvla-inference",
