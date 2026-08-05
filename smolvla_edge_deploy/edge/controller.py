@@ -77,6 +77,7 @@ class AutonomyController:
         startup_sensor_wait_started_ns = None
         tick = 0
         next_deadline_ns = None
+        has_selectable_action = False
         try:
             audit = JsonlAuditWriter(self.audit_root)
             audit.start()
@@ -131,6 +132,15 @@ class AutonomyController:
                     continue
                 if self.state is RunState.WAITING:
                     self.backend.engage(state[:6])
+                    safe_target = getattr(self.backend, "last_safe_joint_target", None)
+                    try:
+                        safe_target = np.asarray(safe_target, dtype=np.float64)
+                    except (TypeError, ValueError):
+                        safe_target = None
+                    if (safe_target is None or safe_target.shape != (6,) or
+                            not np.all(np.isfinite(safe_target))):
+                        safe_target = state[:6]
+                    self.scheduler.seed(safe_target, at_ns=now_ns)
                     if self.mode is RunMode.EXECUTING:
                         self.backend.start_loop()
                     self.state = RunState.ARMED
@@ -150,29 +160,43 @@ class AutonomyController:
                     if latency_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
                     try:
-                        first_index = self.scheduler.publish(result)
-                    except (InvalidActionChunk, StaleActionChunk) as exc:
+                        publication = self.scheduler.publish(result, dispatch_ns)
+                    except InvalidActionChunk as exc:
                         raise StopRun(f"invalid_action_chunk: {exc}") from exc
-                    if first_index is not None:
+                    except StaleActionChunk as exc:
+                        raise StopRun(f"stale_action_chunk: {exc}") from exc
+                    if publication is not None:
                         pending_since_ns = None
+                        has_selectable_action = True
                         self._write(
                             audit,
                             "inference_result",
                             observed_ns=result.observed_ns,
                             finished_ns=result.finished_ns,
                             latency_ns=latency_ns,
-                            first_action_index=first_index,
+                            dispatch_ns=dispatch_ns,
+                            block_id=publication.block_id,
+                            first_action_index=publication.first_action_index,
+                            first_action_position=publication.first_action_position,
                         )
-                try:
-                    action = self.scheduler.next_action_at(dispatch_ns)
-                except StaleActionChunk as exc:
-                    raise StopRun(f"stale_action_chunk: {exc}") from exc
-                if action is None:
+                if has_selectable_action:
+                    try:
+                        selection = self.scheduler.next_action_at(dispatch_ns)
+                    except StaleActionChunk as exc:
+                        raise StopRun(f"stale_action_chunk: {exc}") from exc
+                else:
+                    selection = None
+                if selection is None:
                     if pending_since_ns is not None and dispatch_ns - pending_since_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
                     self._hold(audit, state)
                 else:
-                    self._dispatch(audit, action)
+                    self._dispatch(
+                        audit,
+                        selection.action,
+                        selection=selection,
+                        measured_q=state[:6],
+                    )
                 tick += 1
                 if max_ticks is not None and tick >= max_ticks:
                     raise StopRun("tick_limit")
@@ -214,7 +238,7 @@ class AutonomyController:
                 audit.close()
         return reason
 
-    def _dispatch(self, audit, action):
+    def _dispatch(self, audit, action, *, selection=None, measured_q=None):
         joints = np.asarray(action[:6], dtype=np.float64)
         gripper_ctrl = float(np.clip(action[6], 0.0, 1.0) * 255.0)
         outcome = self.backend.step(joints, gripper_ctrl)
@@ -241,6 +265,33 @@ class AutonomyController:
                     not np.isfinite(gripper_applied_ctrl)):
                 gripper_applied = False
                 gripper_applied_ctrl = None
+        filtered_joint_target = self._finite_joint_vector(
+            getattr(outcome, "filtered_joint_target", None)
+        )
+        try:
+            filter_clamped = tuple(getattr(outcome, "filter_clamped", ()))
+        except TypeError:
+            filter_clamped = ()
+        filter_reason = getattr(outcome, "filter_reason", "")
+        if not isinstance(filter_reason, str):
+            filter_reason = ""
+        selection_payload = {
+            "action_time_ns": None,
+            "block_id": None,
+            "outgoing_block_id": None,
+            "blend_weight": None,
+            "outgoing_joint_target": None,
+            "incoming_joint_target": None,
+        }
+        if selection is not None:
+            selection_payload.update(
+                action_time_ns=selection.action_time_ns,
+                block_id=selection.block_id,
+                outgoing_block_id=selection.outgoing_block_id,
+                blend_weight=selection.blend_weight,
+                outgoing_joint_target=selection.outgoing_joint_target.tolist(),
+                incoming_joint_target=selection.incoming_joint_target.tolist(),
+            )
         self._write(
             audit,
             "dispatch",
@@ -253,6 +304,13 @@ class AutonomyController:
             gripper_applied=gripper_applied,
             gripper_permission=gripper_permission,
             gripper_applied_ctrl=gripper_applied_ctrl,
+            blended_joint_target=joints.tolist(),
+            measured_q=self._finite_joint_vector(measured_q),
+            measured_dq=self._optional_current_joint_velocities(),
+            filtered_joint_target=filtered_joint_target,
+            filter_clamped=filter_clamped,
+            filter_reason=filter_reason,
+            **selection_payload,
         )
         if not ok:
             raise StopRun(f"backend_rejected: {message}")
@@ -267,6 +325,26 @@ class AutonomyController:
         self._write(audit, "hold", gripper_ctrl=None, backend_ok=ok is not False)
         if ok is False:
             raise StopRun("backend_rejected: watchdog keepalive failed")
+
+    @staticmethod
+    def _finite_joint_vector(value):
+        try:
+            joints = np.asarray(value, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        if joints.shape != (6,) or not np.all(np.isfinite(joints)):
+            return None
+        return joints.tolist()
+
+    def _optional_current_joint_velocities(self):
+        get_velocities = getattr(self.backend, "get_current_joint_velocities", None)
+        if not callable(get_velocities):
+            return None
+        try:
+            velocities = get_velocities()
+        except Exception:
+            return None
+        return self._finite_joint_vector(velocities)
 
     def _write(self, audit, event, **payload):
         audit.write(

@@ -44,7 +44,8 @@ class ManualClock:
 
 
 class FakeBackend:
-    def __init__(self, step_ok=True, step_message="ok", gripper_applied=True):
+    def __init__(self, step_ok=True, step_message="ok", gripper_applied=True,
+                 step_result=None):
         self.steps = []
         self.holds = []
         self.connect_calls = 0
@@ -54,6 +55,7 @@ class FakeBackend:
         self.step_ok = step_ok
         self.step_message = step_message
         self.gripper_applied = gripper_applied
+        self.step_result = step_result
 
     def connect(self):
         self.connect_calls += 1
@@ -70,6 +72,8 @@ class FakeBackend:
 
     def step(self, joints, gripper_ctrl):
         self.steps.append(("would_send", np.asarray(joints).copy(), gripper_ctrl))
+        if self.step_result is not None:
+            return self.step_result
         return BackendStepResult(
             self.step_ok, self.step_message, self.gripper_applied
         )
@@ -145,6 +149,20 @@ class FakeWorker:
         self.closed = True
 
 
+class SequenceWorker(FakeWorker):
+    def __init__(self, results, release_on_take_calls):
+        super().__init__()
+        self.results = list(results)
+        self.release_on_take_calls = set(release_on_take_calls)
+        self.take_calls = 0
+
+    def take_result(self):
+        self.take_calls += 1
+        if self.take_calls in self.release_on_take_calls:
+            return self.results.pop(0)
+        return None
+
+
 class PendingThenReadyWorker(FakeWorker):
     """Model the CUDA child remaining alive while ONNX sessions initialize."""
 
@@ -199,12 +217,12 @@ def valid_result():
     )
 
 
-def result_with_chunk(chunk):
+def result_with_chunk(chunk, *, observed_ns=0, finished_ns=1):
     return InferenceResult(
         chunk=np.asarray(chunk, dtype=np.float32),
-        observed_ns=0,
+        observed_ns=observed_ns,
         started_ns=1,
-        finished_ns=1,
+        finished_ns=finished_ns,
     )
 
 
@@ -646,6 +664,62 @@ def test_stale_inference_result_stops_before_dispatch(tmp_path):
     assert backend.disengaged is True
 
 
+def test_controller_dispatches_scheduler_blend_and_audits_trajectory_metadata(tmp_path):
+    clock = ManualClock()
+    backend = FakeBackend(step_result=BackendStepResult(
+        True,
+        "ok",
+        filtered_joint_target=np.arange(6, dtype=np.float64),
+        filter_clamped=("velocity",),
+        filter_reason="rate limited",
+    ))
+    backend.get_current_joint_velocities = lambda: np.arange(6, dtype=np.float64)
+    audit_root = tmp_path / "blended_dispatch"
+    worker = SequenceWorker([
+        result_with_chunk(np.zeros((50, 7), np.float32), observed_ns=0, finished_ns=0),
+        result_with_chunk(np.pad(np.full((50, 6), 10.0, np.float32), ((0, 0), (0, 1))),
+                          observed_ns=80_000_000, finished_ns=80_000_000),
+    ], release_on_take_calls={1, 5})
+    controller = AutonomyController(
+        backend=backend, frames=ReadyFrames(), worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32), mode=RunMode.DRY_RUN,
+        audit_root=audit_root, monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+    )
+    assert controller.run(max_ticks=7) == "tick_limit"
+    sent = [entry[1][0] for entry in backend.steps]
+    assert sent[4] == 0.0
+    assert 0.0 < sent[5] < 10.0
+    dispatches = [e for e in read_events(audit_root) if e["event"] == "dispatch"]
+    assert {"action_time_ns", "block_id", "blend_weight", "outgoing_joint_target",
+            "incoming_joint_target", "blended_joint_target", "measured_q"} <= dispatches[-1].keys()
+    assert dispatches[-1]["filtered_joint_target"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    assert dispatches[-1]["filter_clamped"] == ["velocity"]
+    assert dispatches[-1]["filter_reason"] == "rate limited"
+    assert dispatches[-1]["measured_q"] == [0.0] * 6
+    assert dispatches[-1]["measured_dq"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+
+
+def test_dispatch_omits_malformed_optional_joint_velocity_telemetry(tmp_path):
+    backend = FakeBackend()
+    backend.get_current_joint_velocities = lambda: np.full(6, np.nan)
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+    )
+    audit = MemoryAudit()
+    controller._dispatch(
+        audit,
+        np.array([0, 0, 0, 0, 0, 0, 0], np.float32),
+        measured_q=np.zeros(6),
+    )
+    assert audit.events[-1]["measured_dq"] is None
+
+
 def test_invalid_chunk_and_backend_rejection_fail_closed(tmp_path):
     invalid_backend = FakeBackend()
     invalid = AutonomyController(
@@ -743,7 +817,9 @@ def test_overrun_resyncs_without_a_servoj_burst(tmp_path):
     assert len(backend.step_times_ns) == 3
     gaps = np.diff(backend.step_times_ns)
     assert np.all(gaps >= 20_000_000), gaps
-    assert [step[1][0] for step in backend.steps] == [1.0, 5.0, 6.0]
+    assert np.allclose(
+        [step[1][0] for step in backend.steps], [0.0, 2.5, 3.888]
+    )
 
 
 def test_stall_past_the_entire_chunk_fails_closed(tmp_path):
@@ -770,6 +846,7 @@ def test_stall_past_the_entire_chunk_fails_closed(tmp_path):
 def test_dispatch_time_skips_rows_after_worker_stalls_mid_tick(tmp_path):
     """The action index is measured at servo dispatch, not tick entry."""
     clock = ManualClock()
+    audit_root = tmp_path / "dispatch_time_stall"
 
     class DelayedWorker(FakeWorker):
         def take_result(self):
@@ -785,12 +862,17 @@ def test_dispatch_time_skips_rows_after_worker_stalls_mid_tick(tmp_path):
         worker=DelayedWorker(result_with_chunk(chunk)),
         state_reader=lambda: np.zeros(7, np.float32),
         mode=RunMode.DRY_RUN,
-        audit_root=tmp_path,
+        audit_root=audit_root,
         monotonic_ns=clock,
         sleep=lambda _seconds: None,
     )
     assert controller.run(max_ticks=1) == "tick_limit"
-    assert backend.steps[0][1][0] == 5.0
+    dispatch = next(
+        event for event in read_events(audit_root) if event["event"] == "dispatch"
+    )
+    assert backend.steps[0][1][0] == 0.0
+    assert dispatch["action_time_ns"] == 100_000_000
+    assert dispatch["incoming_joint_target"][0] == 5.0
 
 
 def test_dispatch_time_rejects_chunk_expired_by_worker_stall(tmp_path):
@@ -881,6 +963,8 @@ if __name__ == "__main__":
         test_dispatch_leaves_legacy_gripper_outcome_unconfirmed(path)
         test_generic_safety_hold_audits_blocked_gripper_permission(path)
         test_stale_inference_result_stops_before_dispatch(path)
+        test_controller_dispatches_scheduler_blend_and_audits_trajectory_metadata(path)
+        test_dispatch_omits_malformed_optional_joint_velocity_telemetry(path)
         test_invalid_chunk_and_backend_rejection_fail_closed(path)
         test_manual_stop_and_runtime_limit_are_audited(path)
         test_overrun_resyncs_without_a_servoj_burst(path)
