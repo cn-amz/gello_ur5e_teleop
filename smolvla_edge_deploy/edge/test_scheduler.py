@@ -113,6 +113,32 @@ def test_new_publish_during_blend_uses_the_current_composite_as_its_outgoing_pat
     assert halfway.action[0] == 20.0
 
 
+def test_completed_blend_does_not_sample_an_expired_outgoing_block():
+    scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
+    scheduler.seed(np.zeros(6), at_ns=0)
+    old = np.zeros((50, 7), np.float32); old[:, :6] = 10.0
+    new = np.zeros((50, 7), np.float32); new[:, :6] = 30.0
+    scheduler.publish(result(0, 0, old), 0)
+    scheduler.publish(result(780_000_000, 780_000_000, new), 780_000_000)
+
+    assert scheduler.next_action_at(1_000_000_000).action[0] == 30.0
+
+
+def test_publish_rejects_finite_values_that_overflow_float32_actions():
+    scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
+    huge = np.full((50, 7), 1e100, dtype=np.float64)
+
+    with pytest.raises(InvalidActionChunk):
+        scheduler.publish(result(0, 0, huge), 0)
+
+
+def test_seed_rejects_finite_values_that_overflow_float32_actions():
+    scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
+
+    with pytest.raises(InvalidActionChunk):
+        scheduler.seed(np.full(6, 1e100, dtype=np.float64), at_ns=0)
+
+
 def test_scheduler_still_rejects_invalid_old_and_expired_chunks():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
     scheduler.seed(np.zeros(6), at_ns=0)
@@ -132,5 +158,8 @@ if __name__ == "__main__":
     test_dispatch_rejects_a_chunk_that_expires_while_the_loop_is_stalled()
     test_publish_rejects_invalid_data_and_older_result()
     test_new_publish_during_blend_uses_the_current_composite_as_its_outgoing_path()
+    test_completed_blend_does_not_sample_an_expired_outgoing_block()
+    test_publish_rejects_finite_values_that_overflow_float32_actions()
+    test_seed_rejects_finite_values_that_overflow_float32_actions()
     test_scheduler_still_rejects_invalid_old_and_expired_chunks()
     print("PASS latency-compensated action scheduling")

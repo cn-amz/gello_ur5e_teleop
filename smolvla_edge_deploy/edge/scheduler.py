@@ -81,6 +81,8 @@ class _BlendTrajectory:
     ends_ns: int
 
     def sample(self, at_ns):
+        if int(at_ns) >= self.ends_ns:
+            return self.incoming.sample(at_ns)
         outgoing = self.outgoing.sample(at_ns)
         incoming = self.incoming.sample(at_ns)
         span_ns = self.ends_ns - self.started_ns
@@ -90,6 +92,20 @@ class _BlendTrajectory:
         return _TrajectorySample(joints, incoming.gripper, self.incoming.block_id)
 
     def scheduled_action(self, at_ns):
+        if int(at_ns) >= self.ends_ns:
+            incoming = self.incoming.sample(at_ns)
+            action = np.empty(7, dtype=np.float32)
+            action[:6] = incoming.joints
+            action[6] = incoming.gripper
+            return ScheduledAction(
+                action=action.copy(),
+                action_time_ns=int(at_ns),
+                block_id=self.incoming.block_id,
+                outgoing_block_id=None,
+                blend_weight=1.0,
+                outgoing_joint_target=incoming.joints.astype(np.float64, copy=True),
+                incoming_joint_target=incoming.joints.astype(np.float64, copy=True),
+            )
         outgoing = self.outgoing.sample(at_ns)
         incoming = self.incoming.sample(at_ns)
         span_ns = self.ends_ns - self.started_ns
@@ -125,19 +141,23 @@ class ActionChunkScheduler:
 
     def seed(self, joints, at_ns):
         """Begin a controller session with a constant, finite arm target."""
-        joints = np.asarray(joints, dtype=np.float64)
+        joints = np.asarray(joints)
         if joints.shape != (6,):
             raise InvalidActionChunk("seed joints must have shape (6,)")
         if not np.all(np.isfinite(joints)):
             raise InvalidActionChunk("seed joints contain non-finite values")
+        with np.errstate(over="ignore", invalid="ignore"):
+            joints = np.asarray(joints, dtype=np.float32)
+        if not np.all(np.isfinite(joints)):
+            raise InvalidActionChunk("seed joints cannot be represented as finite float32")
         int(at_ns)
-        self._active = _ConstantTrajectory(joints.copy())
+        self._active = _ConstantTrajectory(joints.astype(np.float64, copy=True))
         self._latest_observed_ns = None
         self._next_block_id = 0
 
     def publish(self, result: InferenceResult, dispatch_ns):
         """Blend a newer policy block into the trajectory at ``dispatch_ns``."""
-        self._validate_result(result)
+        chunk = self._validate_result(result)
         if (
             self._latest_observed_ns is not None
             and result.observed_ns <= self._latest_observed_ns
@@ -149,7 +169,7 @@ class ActionChunkScheduler:
         first_index = math.ceil(first_position)
         block = _PolicyBlock(
             block_id=self._next_block_id,
-            chunk=np.asarray(result.chunk, dtype=np.float32).copy(),
+            chunk=chunk,
             observed_ns=int(result.observed_ns),
             control_dt_ns=self.control_dt_ns,
         )
@@ -210,5 +230,12 @@ class ActionChunkScheduler:
             )
         if not np.all(np.isfinite(chunk)):
             raise InvalidActionChunk("action chunk contains non-finite values")
+        with np.errstate(over="ignore", invalid="ignore"):
+            float32_chunk = np.asarray(chunk, dtype=np.float32)
+        if not np.all(np.isfinite(float32_chunk)):
+            raise InvalidActionChunk(
+                "action chunk cannot be represented as finite float32"
+            )
         if result.finished_ns < result.observed_ns:
             raise InvalidActionChunk("result timestamp precedes observation")
+        return float32_chunk.copy()
