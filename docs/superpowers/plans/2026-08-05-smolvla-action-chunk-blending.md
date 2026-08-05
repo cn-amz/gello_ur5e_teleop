@@ -105,15 +105,18 @@
   def test_scheduler_still_rejects_invalid_old_and_expired_chunks():
       scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
       scheduler.seed(np.zeros(6), at_ns=0)
-      with pytest.raises(InvalidActionChunk):
-          scheduler.publish(result(0, 0, np.zeros((50, 6), np.float32)), 0)
+      assert_raises(
+          InvalidActionChunk,
+          scheduler.publish,
+          result(0, 0, np.zeros((50, 6), np.float32)),
+          0,
+      )
       scheduler.publish(result(100, 100, np.zeros((50, 7), np.float32)), 100)
       assert scheduler.publish(result(99, 99, np.zeros((50, 7), np.float32)), 100) is None
-      with pytest.raises(StaleActionChunk):
-          scheduler.next_action_at(1_100_000_000)
+      assert_raises(StaleActionChunk, scheduler.next_action_at, 1_100_000_000)
   ```
 
-  Add `import pytest` at the top of the file and convert the existing manual `try/except` tests to `pytest.raises` in the same edit so this executable suite has one assertion style.
+  Add a small local `assert_raises(expected_exception, callback, *args, **kwargs)` helper using only the standard library. It must fail if the callback raises no exception or a different exception, and replace all exception contracts with it. This keeps the executable suite self-contained in the specified Conda environment, which does not install pytest.
 
 - [ ] **Step 4: Implement the smallest trajectory types and scheduler API that meet those contracts**
 
@@ -136,7 +139,7 @@
   conda run -n smolvla_ur5e python smolvla_edge_deploy/edge/test_scheduler.py
   ```
 
-  Expected: all legacy expiration/older-result contracts and the three new continuity contracts pass. Update legacy expectations to `ScheduledAction.action[...]` and pass explicit `dispatch_ns` to `publish()`; do not remove a stale/invalid test merely because blending changes normal selection.
+  Expected: all legacy expiration/older-result contracts and the three new continuity contracts pass without a pytest dependency. Update legacy expectations to `ScheduledAction.action[...]` and pass explicit `dispatch_ns` to `publish()`; do not remove a stale/invalid test merely because blending changes normal selection.
 
 - [ ] **Step 6: Commit the scheduler-only deliverable**
 

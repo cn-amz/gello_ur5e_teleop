@@ -4,7 +4,6 @@ from pathlib import Path
 import sys
 
 import numpy as np
-import pytest
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -16,6 +15,19 @@ from smolvla_edge_deploy.edge.scheduler import (
     InvalidActionChunk,
     StaleActionChunk,
 )
+
+
+def assert_raises(expected_exception, callback, *args, **kwargs):
+    """Assert a callback raises exactly the contract's exception type."""
+    try:
+        callback(*args, **kwargs)
+    except expected_exception:
+        return
+    except Exception as exc:
+        raise AssertionError(
+            f"expected {expected_exception.__name__}, got {type(exc).__name__}"
+        ) from exc
+    raise AssertionError(f"expected {expected_exception.__name__} to be raised")
 
 
 def result(observed_ns, finished_ns, chunk=None):
@@ -68,8 +80,12 @@ def test_publish_skips_actions_expired_during_236ms_inference():
 def test_publish_rejects_result_with_no_unexpired_action():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
     scheduler.seed(np.zeros(6), at_ns=0)
-    with pytest.raises(StaleActionChunk):
-        scheduler.publish(result(0, 1_000_000_000), 1_000_000_000)
+    assert_raises(
+        StaleActionChunk,
+        scheduler.publish,
+        result(0, 1_000_000_000),
+        1_000_000_000,
+    )
 
 
 def test_dispatch_fast_forwards_after_a_control_loop_stall():
@@ -85,15 +101,18 @@ def test_dispatch_rejects_a_chunk_that_expires_while_the_loop_is_stalled():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
     scheduler.seed(np.zeros(6), at_ns=0)
     scheduler.publish(result(0, 1), 1)
-    with pytest.raises(StaleActionChunk):
-        scheduler.next_action_at(1_000_000_000)
+    assert_raises(StaleActionChunk, scheduler.next_action_at, 1_000_000_000)
 
 
 def test_publish_rejects_invalid_data_and_older_result():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
     scheduler.seed(np.zeros(6), at_ns=0)
-    with pytest.raises(InvalidActionChunk):
-        scheduler.publish(result(0, 20_000_000, np.zeros((50, 6), np.float32)), 0)
+    assert_raises(
+        InvalidActionChunk,
+        scheduler.publish,
+        result(0, 20_000_000, np.zeros((50, 6), np.float32)),
+        0,
+    )
     scheduler.publish(result(100, 20_000_100), 100)
     assert scheduler.publish(result(99, 20_000_099), 100) is None
 
@@ -128,26 +147,32 @@ def test_publish_rejects_finite_values_that_overflow_float32_actions():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
     huge = np.full((50, 7), 1e100, dtype=np.float64)
 
-    with pytest.raises(InvalidActionChunk):
-        scheduler.publish(result(0, 0, huge), 0)
+    assert_raises(InvalidActionChunk, scheduler.publish, result(0, 0, huge), 0)
 
 
 def test_seed_rejects_finite_values_that_overflow_float32_actions():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
 
-    with pytest.raises(InvalidActionChunk):
-        scheduler.seed(np.full(6, 1e100, dtype=np.float64), at_ns=0)
+    assert_raises(
+        InvalidActionChunk,
+        scheduler.seed,
+        np.full(6, 1e100, dtype=np.float64),
+        at_ns=0,
+    )
 
 
 def test_scheduler_still_rejects_invalid_old_and_expired_chunks():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
     scheduler.seed(np.zeros(6), at_ns=0)
-    with pytest.raises(InvalidActionChunk):
-        scheduler.publish(result(0, 0, np.zeros((50, 6), np.float32)), 0)
+    assert_raises(
+        InvalidActionChunk,
+        scheduler.publish,
+        result(0, 0, np.zeros((50, 6), np.float32)),
+        0,
+    )
     scheduler.publish(result(100, 100, np.zeros((50, 7), np.float32)), 100)
     assert scheduler.publish(result(99, 99, np.zeros((50, 7), np.float32)), 100) is None
-    with pytest.raises(StaleActionChunk):
-        scheduler.next_action_at(1_100_000_000)
+    assert_raises(StaleActionChunk, scheduler.next_action_at, 1_100_000_000)
 
 
 if __name__ == "__main__":
