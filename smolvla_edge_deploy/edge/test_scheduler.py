@@ -143,6 +143,25 @@ def test_completed_blend_does_not_sample_an_expired_outgoing_block():
     assert scheduler.next_action_at(1_000_000_000).action[0] == 30.0
 
 
+def test_publish_rejects_a_blend_when_the_active_path_expires_before_it_ends():
+    scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
+    scheduler.seed(np.zeros(6), at_ns=0)
+    old = np.zeros((50, 7), np.float32); old[:, :6] = 10.0
+    new = np.zeros((50, 7), np.float32); new[:, :6] = 30.0
+    scheduler.publish(result(0, 0, old), 0)
+
+    assert_raises(
+        StaleActionChunk,
+        scheduler.publish,
+        result(900_000_000, 900_000_000, new),
+        900_000_000,
+    )
+
+    still_active = scheduler.next_action_at(900_000_000)
+    assert still_active.block_id == 0
+    assert still_active.action[0] == 10.0
+
+
 def test_publish_rejects_finite_values_that_overflow_float32_actions():
     scheduler = ActionChunkScheduler(control_dt_ns=20_000_000)
     huge = np.full((50, 7), 1e100, dtype=np.float64)
@@ -184,6 +203,7 @@ if __name__ == "__main__":
     test_publish_rejects_invalid_data_and_older_result()
     test_new_publish_during_blend_uses_the_current_composite_as_its_outgoing_path()
     test_completed_blend_does_not_sample_an_expired_outgoing_block()
+    test_publish_rejects_a_blend_when_the_active_path_expires_before_it_ends()
     test_publish_rejects_finite_values_that_overflow_float32_actions()
     test_seed_rejects_finite_values_that_overflow_float32_actions()
     test_scheduler_still_rejects_invalid_old_and_expired_chunks()

@@ -52,6 +52,9 @@ class _ConstantTrajectory:
     def sample(self, at_ns):
         return _TrajectorySample(self.joints.copy(), 0.0, None)
 
+    def covers(self, start_ns, end_ns):
+        return True
+
 
 @dataclass(frozen=True)
 class _PolicyBlock:
@@ -72,6 +75,11 @@ class _PolicyBlock:
         gripper = float(self.chunk[min(upper, self.chunk.shape[0] - 1), 6])
         return _TrajectorySample(joints.astype(np.float64, copy=True), gripper, self.block_id)
 
+    def covers(self, start_ns, end_ns):
+        first_ns = self.observed_ns
+        last_ns = self.observed_ns + (self.chunk.shape[0] - 1) * self.control_dt_ns
+        return first_ns <= int(start_ns) and int(end_ns) <= last_ns
+
 
 @dataclass(frozen=True)
 class _BlendTrajectory:
@@ -90,6 +98,17 @@ class _BlendTrajectory:
         weight = 3.0 * progress * progress - 2.0 * progress * progress * progress
         joints = outgoing.joints * (1.0 - weight) + incoming.joints * weight
         return _TrajectorySample(joints, incoming.gripper, self.incoming.block_id)
+
+    def covers(self, start_ns, end_ns):
+        start_ns = int(start_ns)
+        end_ns = int(end_ns)
+        if start_ns >= self.ends_ns:
+            return self.incoming.covers(start_ns, end_ns)
+        before_completion_ns = min(end_ns, self.ends_ns)
+        return (
+            self.outgoing.covers(start_ns, before_completion_ns)
+            and self.incoming.covers(start_ns, end_ns)
+        )
 
     def scheduled_action(self, at_ns):
         if int(at_ns) >= self.ends_ns:
@@ -173,15 +192,17 @@ class ActionChunkScheduler:
             observed_ns=int(result.observed_ns),
             control_dt_ns=self.control_dt_ns,
         )
-        try:
-            block.sample(dispatch_ns)
-            block.sample(dispatch_ns + self._BLEND_DURATION_NS)
-        except StaleActionChunk as error:
+        outgoing = self._active
+        blend_ends_ns = dispatch_ns + self._BLEND_DURATION_NS
+        if not block.covers(dispatch_ns, blend_ends_ns):
             raise StaleActionChunk(
                 f"action chunk cannot cover 200 ms blend from index {first_index}"
-            ) from error
+            )
+        if outgoing is not None and not outgoing.covers(dispatch_ns, blend_ends_ns):
+            raise StaleActionChunk(
+                "active trajectory cannot cover 200 ms blend at dispatch"
+            )
 
-        outgoing = self._active
         if outgoing is None:
             self._active = block
         else:
@@ -189,7 +210,7 @@ class ActionChunkScheduler:
                 outgoing=outgoing,
                 incoming=block,
                 started_ns=dispatch_ns,
-                ends_ns=dispatch_ns + self._BLEND_DURATION_NS,
+                ends_ns=blend_ends_ns,
             )
         self._latest_observed_ns = block.observed_ns
         self._next_block_id += 1

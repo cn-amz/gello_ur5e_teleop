@@ -71,6 +71,77 @@ rg -n '"event": "(state|stop|inference_result)"|sensor_not_ready|inference_timeo
   "$latest/events.jsonl"
 ```
 
+同时检查 `dispatch` 审计和异步审计队列的丢弃计数。以下分析只使用 Python 标准库；它读取日志，
+不会连接硬件或改变运行结果：
+
+```bash
+rg -n '"event": "(state|stop|inference_result|dispatch)"|sensor_not_ready|inference_timeout|backend_rejected|controller_error' \
+  "$latest/events.jsonl"
+python - "$latest/events.jsonl" "$latest/summary.json" <<'PY'
+import json
+import math
+import sys
+
+events_path, summary_path = sys.argv[1:]
+with open(events_path, encoding="utf-8") as stream:
+    events = [json.loads(line) for line in stream if line.strip()]
+dispatches = [event for event in events if event.get("event") == "dispatch"]
+with open(summary_path, encoding="utf-8") as stream:
+    dropped_events = json.load(stream).get("dropped_events")
+
+print(f"dispatches={len(dispatches)} dropped_events={dropped_events}")
+times = [event["monotonic_ns"] for event in dispatches]
+intervals_ms = [(later - earlier) / 1_000_000 for earlier, later in zip(times, times[1:])]
+if intervals_ms:
+    print(
+        "cadence_ms "
+        f"count={len(intervals_ms)} min={min(intervals_ms):.3f} "
+        f"median={sorted(intervals_ms)[len(intervals_ms) // 2]:.3f} "
+        f"max={max(intervals_ms):.3f}"
+    )
+
+transitions = []
+previous_block = None
+previous_target = None
+target_deltas = []
+boundary_deltas = []
+previous_weight = {}
+weight_regressions = []
+for event in dispatches:
+    block = event.get("block_id")
+    if previous_block is not None and block != previous_block:
+        transitions.append((event.get("monotonic_ns"), previous_block, block))
+    outgoing = event.get("outgoing_block_id")
+    weight = event.get("blend_weight")
+    if outgoing is not None and isinstance(weight, (int, float)):
+        key = (outgoing, block)
+        if key in previous_weight and weight < previous_weight[key]:
+            weight_regressions.append((event.get("monotonic_ns"), key, previous_weight[key], weight))
+        previous_weight[key] = weight
+    target = event.get("blended_joint_target")
+    if isinstance(target, list) and len(target) == 6 and all(
+        isinstance(value, (int, float)) and math.isfinite(value) for value in target
+    ):
+        if previous_target is not None:
+            delta = [abs(current - prior) for current, prior in zip(target, previous_target)]
+            target_deltas.append(max(delta))
+            if previous_block is not None and block != previous_block:
+                boundary_deltas.append(max(delta))
+        previous_target = target
+    else:
+        previous_target = None
+    previous_block = block
+
+print(f"block_transitions={len(transitions)} sample={transitions[:10]}")
+print(f"blend_weight_regressions={weight_regressions[:10]}")
+print(
+    "adjacent_blended_target_max_abs_rad "
+    f"all={max(target_deltas, default=None)} "
+    f"at_block_transition={max(boundary_deltas, default=None)}"
+)
+PY
+```
+
 审计验收清单：
 
 1. 每个 `dispatch` 都必须包含 `action_time_ns`、`block_id`、`blend_weight`、
@@ -100,8 +171,9 @@ python -m smolvla_edge_deploy.edge.autonomy \
 
 该命令会在通过与 dry-run 相同的启动门控后创建 RTDE control interface，并以 50 Hz 执行。模型
 每次输出 50 个未来关节目标（1 秒视界）；当前 4060 的单块推理约 220–240 ms，调度器会跳过已
-过期的前 11–12 点，通常执行约 10 个及时点后用最新动作块替换旧计划。每个实际目标仍经速度、
-加速度、关节限位、TCP 地面高度和机器人健康检查。
+过期的前 11–12 点。调度器按观测时刻的全局时间轴在动作点间插值，并在每次有效块切换时仅对六个
+关节目标进行恰好 200 ms 的平滑融合；夹爪仍按离散策略值和既有确认语义处理。每个实际目标仍经
+速度、加速度、关节限位、TCP 地面高度和机器人健康检查。
 
 任何异常立刻按 `Ctrl+C`；若有碰撞风险或姿态异常，优先使用实体急停。执行结束后先保存并检查
 `autonomy_runs/run_*/events.jsonl`，再决定是否重复执行。
