@@ -47,6 +47,7 @@ class AutonomyController:
         worker_startup_timeout_ns=10_000_000_000,
         worker_startup_poll_ns=50_000_000,
         stop_requested=lambda: False,
+        diagnostic_servo_hold=False,
     ):
         self.backend = backend
         self.frames = frames
@@ -63,6 +64,8 @@ class AutonomyController:
         self.worker_startup_timeout_ns = int(worker_startup_timeout_ns)
         self.worker_startup_poll_ns = int(worker_startup_poll_ns)
         self.stop_requested = stop_requested
+        self.diagnostic_servo_hold = bool(diagnostic_servo_hold)
+        self._servo_hold_target = None
         self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
         self.state = RunState.INIT
 
@@ -140,6 +143,7 @@ class AutonomyController:
                     if (safe_target is None or safe_target.shape != (6,) or
                             not np.all(np.isfinite(safe_target))):
                         safe_target = state[:6]
+                    self._servo_hold_target = safe_target.copy()
                     self.scheduler.seed(safe_target, at_ns=now_ns)
                     if self.mode is RunMode.EXECUTING:
                         self.backend.start_loop()
@@ -159,44 +163,54 @@ class AutonomyController:
                     latency_ns = dispatch_ns - result.observed_ns
                     if latency_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
-                    try:
-                        publication = self.scheduler.publish(result, dispatch_ns)
-                    except InvalidActionChunk as exc:
-                        raise StopRun(f"invalid_action_chunk: {exc}") from exc
-                    except StaleActionChunk as exc:
-                        raise StopRun(f"stale_action_chunk: {exc}") from exc
-                    if publication is not None:
+                    publication = None
+                    if self.diagnostic_servo_hold:
                         pending_since_ns = None
-                        has_selectable_action = True
-                        self._write(
+                    else:
+                        try:
+                            publication = self.scheduler.publish(result, dispatch_ns)
+                        except InvalidActionChunk as exc:
+                            raise StopRun(f"invalid_action_chunk: {exc}") from exc
+                        except StaleActionChunk as exc:
+                            raise StopRun(f"stale_action_chunk: {exc}") from exc
+                        if publication is not None:
+                            pending_since_ns = None
+                            has_selectable_action = True
+                    if publication is not None or self.diagnostic_servo_hold:
+                        self._write_inference_result(
                             audit,
-                            "inference_result",
-                            observed_ns=result.observed_ns,
-                            finished_ns=result.finished_ns,
+                            result,
                             latency_ns=latency_ns,
                             dispatch_ns=dispatch_ns,
-                            block_id=publication.block_id,
-                            first_action_index=publication.first_action_index,
-                            first_action_position=publication.first_action_position,
+                            publication=publication,
                         )
-                if has_selectable_action:
-                    try:
-                        selection = self.scheduler.next_action_at(dispatch_ns)
-                    except StaleActionChunk as exc:
-                        raise StopRun(f"stale_action_chunk: {exc}") from exc
-                else:
-                    selection = None
-                if selection is None:
-                    if pending_since_ns is not None and dispatch_ns - pending_since_ns > self.max_sensor_to_result_ns:
+                if self.diagnostic_servo_hold:
+                    if (pending_since_ns is not None and
+                            dispatch_ns - pending_since_ns >
+                            self.max_sensor_to_result_ns):
                         raise StopRun("inference_timeout")
-                    self._hold(audit, state)
+                    self._dispatch_servo_hold(audit, measured_q=state[:6])
                 else:
-                    self._dispatch(
-                        audit,
-                        selection.action,
-                        selection=selection,
-                        measured_q=state[:6],
-                    )
+                    if has_selectable_action:
+                        try:
+                            selection = self.scheduler.next_action_at(dispatch_ns)
+                        except StaleActionChunk as exc:
+                            raise StopRun(f"stale_action_chunk: {exc}") from exc
+                    else:
+                        selection = None
+                    if selection is None:
+                        if (pending_since_ns is not None and
+                                dispatch_ns - pending_since_ns >
+                                self.max_sensor_to_result_ns):
+                            raise StopRun("inference_timeout")
+                        self._hold(audit, state)
+                    else:
+                        self._dispatch(
+                            audit,
+                            selection.action,
+                            selection=selection,
+                            measured_q=state[:6],
+                        )
                 tick += 1
                 if max_ticks is not None and tick >= max_ticks:
                     raise StopRun("tick_limit")
@@ -243,38 +257,7 @@ class AutonomyController:
         gripper_ctrl = float(np.clip(action[6], 0.0, 1.0) * 255.0)
         outcome = self.backend.step(joints, gripper_ctrl)
         ok, message = outcome
-        # A field-less legacy result may continue arm control, but has no
-        # gripper acknowledgement and therefore cannot advance policy state.
-        gripper_applied = bool(getattr(outcome, "gripper_applied", False))
-        gripper_permission = getattr(
-            outcome, "gripper_permission", "normal" if ok else "blocked"
-        )
-        gripper_applied_ctrl = getattr(outcome, "gripper_applied_ctrl", None)
-        if not gripper_applied or gripper_applied_ctrl is None:
-            gripper_applied = False
-            gripper_applied_ctrl = None
-        else:
-            try:
-                confirmed_ctrl = np.asarray(gripper_applied_ctrl)
-                if confirmed_ctrl.ndim != 0:
-                    raise ValueError("gripper confirmation must be scalar")
-                gripper_applied_ctrl = float(confirmed_ctrl)
-            except Exception:
-                gripper_applied_ctrl = None
-            if (gripper_applied_ctrl is None or
-                    not np.isfinite(gripper_applied_ctrl)):
-                gripper_applied = False
-                gripper_applied_ctrl = None
-        filtered_joint_target = self._finite_joint_vector(
-            getattr(outcome, "filtered_joint_target", None)
-        )
-        try:
-            filter_clamped = tuple(getattr(outcome, "filter_clamped", ()))
-        except TypeError:
-            filter_clamped = ()
-        filter_reason = getattr(outcome, "filter_reason", "")
-        if not isinstance(filter_reason, str):
-            filter_reason = ""
+        outcome_payload = self._outcome_audit_payload(outcome, ok)
         selection_payload = {
             "action_time_ns": None,
             "block_id": None,
@@ -301,23 +284,140 @@ class AutonomyController:
             would_send=self.mode is RunMode.DRY_RUN,
             backend_ok=bool(ok),
             message=message,
-            gripper_applied=gripper_applied,
-            gripper_permission=gripper_permission,
-            gripper_applied_ctrl=gripper_applied_ctrl,
             blended_joint_target=joints.tolist(),
             measured_q=self._finite_joint_vector(measured_q),
             measured_dq=self._optional_current_joint_velocities(),
-            filtered_joint_target=filtered_joint_target,
-            filter_clamped=filter_clamped,
-            filter_reason=filter_reason,
             **selection_payload,
+            **outcome_payload,
         )
         if not ok:
             raise StopRun(f"backend_rejected: {message}")
         update_gripper = getattr(self.state_reader, "set_gripper_closedness", None)
-        if (gripper_applied and gripper_applied_ctrl is not None and
+        if (outcome_payload["gripper_applied"] and
+                outcome_payload["gripper_applied_ctrl"] is not None and
                 callable(update_gripper)):
-            update_gripper(gripper_applied_ctrl / 255.0)
+            update_gripper(outcome_payload["gripper_applied_ctrl"] / 255.0)
+
+    def _dispatch_servo_hold(self, audit, *, measured_q=None):
+        """Run the fixed diagnostic target through the normal backend path."""
+        outcome = self.backend.step(self._servo_hold_target, None)
+        ok, message = outcome
+        target = self._finite_joint_vector(self._servo_hold_target)
+        outcome_payload = self._outcome_audit_payload(outcome, ok)
+        outcome_payload.update(
+            gripper_applied=False,
+            gripper_permission=None,
+            gripper_applied_ctrl=None,
+        )
+        self._write(
+            audit,
+            "servo_hold_dispatch",
+            raw_action=target,
+            joint_target=target,
+            gripper_ctrl=None,
+            backend_ok=bool(ok),
+            message=message,
+            blended_joint_target=target,
+            measured_q=self._finite_joint_vector(measured_q),
+            measured_dq=self._optional_current_joint_velocities(),
+            **outcome_payload,
+        )
+        if not ok:
+            raise StopRun(f"backend_rejected: {message}")
+
+    def _outcome_audit_payload(self, outcome, ok):
+        """Extract backend verdict fields shared by policy and diagnostic sends."""
+        # A field-less legacy result may continue arm control, but has no
+        # gripper acknowledgement and therefore cannot advance policy state.
+        gripper_applied = bool(getattr(outcome, "gripper_applied", False))
+        gripper_permission = getattr(
+            outcome, "gripper_permission", "normal" if ok else "blocked"
+        )
+        gripper_applied_ctrl = getattr(outcome, "gripper_applied_ctrl", None)
+        if not gripper_applied or gripper_applied_ctrl is None:
+            gripper_applied = False
+            gripper_applied_ctrl = None
+        else:
+            try:
+                confirmed_ctrl = np.asarray(gripper_applied_ctrl)
+                if confirmed_ctrl.ndim != 0:
+                    raise ValueError("gripper confirmation must be scalar")
+                gripper_applied_ctrl = float(confirmed_ctrl)
+            except Exception:
+                gripper_applied_ctrl = None
+            if (gripper_applied_ctrl is None or
+                    not np.isfinite(gripper_applied_ctrl)):
+                gripper_applied = False
+                gripper_applied_ctrl = None
+        try:
+            filter_clamped = tuple(getattr(outcome, "filter_clamped", ()))
+        except TypeError:
+            filter_clamped = ()
+        filter_reason = getattr(outcome, "filter_reason", "")
+        if not isinstance(filter_reason, str):
+            filter_reason = ""
+        return {
+            "gripper_applied": gripper_applied,
+            "gripper_permission": gripper_permission,
+            "gripper_applied_ctrl": gripper_applied_ctrl,
+            "filtered_joint_target": self._finite_joint_vector(
+                getattr(outcome, "filtered_joint_target", None)
+            ),
+            "filter_clamped": filter_clamped,
+            "filter_reason": filter_reason,
+        }
+
+    def _write_inference_result(
+        self, audit, result, *, latency_ns, dispatch_ns, publication
+    ):
+        cam1_captured_ns = self._optional_integer(
+            getattr(result, "cam1_captured_ns", None)
+        )
+        cam2_captured_ns = self._optional_integer(
+            getattr(result, "cam2_captured_ns", None)
+        )
+        payload = {
+            "observed_ns": result.observed_ns,
+            "finished_ns": result.finished_ns,
+            "latency_ns": latency_ns,
+            "dispatch_ns": dispatch_ns,
+            "requested_ns": self._optional_integer(
+                getattr(result, "requested_ns", None)
+            ),
+            "cam1_captured_ns": cam1_captured_ns,
+            "cam2_captured_ns": cam2_captured_ns,
+            "input_state": self._finite_state_vector(
+                getattr(result, "input_state", None)
+            ),
+            "fixed_diffusion_noise_seed": getattr(
+                result, "fixed_diffusion_noise_seed", None
+            ),
+            "noise_mode": (
+                "fresh_per_inference"
+                if getattr(result, "fixed_diffusion_noise_seed", None) is None
+                else "fixed_per_worker"
+            ),
+            "cam1_age_ns": (
+                dispatch_ns - cam1_captured_ns
+                if cam1_captured_ns is not None else None
+            ),
+            "cam2_age_ns": (
+                dispatch_ns - cam2_captured_ns
+                if cam2_captured_ns is not None else None
+            ),
+            "camera_skew_ns": (
+                abs(cam1_captured_ns - cam2_captured_ns)
+                if cam1_captured_ns is not None and cam2_captured_ns is not None
+                else None
+            ),
+        }
+        if publication is not None:
+            payload.update(
+                block_id=publication.block_id,
+                first_action_index=publication.first_action_index,
+                first_action_position=publication.first_action_position,
+            )
+        self._write(audit, "inference_result", **payload)
 
     def _hold(self, audit, state):
         """Keep the watchdog alive; holds are never gripper commands."""
@@ -335,6 +435,22 @@ class AutonomyController:
         if joints.shape != (6,) or not np.all(np.isfinite(joints)):
             return None
         return joints.tolist()
+
+    @staticmethod
+    def _finite_state_vector(value):
+        try:
+            state = np.asarray(value, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        if state.shape != (7,) or not np.all(np.isfinite(state)):
+            return None
+        return state.tolist()
+
+    @staticmethod
+    def _optional_integer(value):
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+            return int(value)
+        return None
 
     def _optional_current_joint_velocities(self):
         get_velocities = getattr(self.backend, "get_current_joint_velocities", None)

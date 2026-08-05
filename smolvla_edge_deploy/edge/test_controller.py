@@ -251,6 +251,126 @@ def test_dry_run_records_would_send_without_gripper_write(tmp_path):
     assert dispatch["joint_target"] == [0.0] * 6
 
 
+def test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(tmp_path):
+    """The diagnostic must exercise servoJ through the safety backend only."""
+    backend = FakeBackend()
+    clock = ManualClock()
+    audit_root = tmp_path / "diagnostic_servo_hold"
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.EXECUTING,
+        audit_root=audit_root,
+        diagnostic_servo_hold=True,
+        monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+    )
+    assert controller.run(max_ticks=3) == "tick_limit"
+    assert len(backend.steps) == 3
+    assert all(
+        np.array_equal(step[1], np.zeros(6)) and step[2] is None
+        for step in backend.steps
+    )
+    assert backend.holds == []
+    events = read_events(audit_root)
+    assert [event["event"] for event in events].count("servo_hold_dispatch") == 3
+    dispatches = [
+        event for event in events if event["event"] == "servo_hold_dispatch"
+    ]
+    assert all(
+        event["gripper_ctrl"] is None
+        and event["gripper_applied"] is False
+        and event["gripper_applied_ctrl"] is None
+        for event in dispatches
+    )
+    assert not any(event["event"] == "dispatch" for event in events)
+
+
+def test_diagnostic_servo_hold_times_out_when_inference_stalls(tmp_path):
+    """A diagnostic may not mask a stalled inference worker."""
+    clock = ManualClock()
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "diagnostic_timeout",
+        diagnostic_servo_hold=True,
+        monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+        max_sensor_to_result_ns=40_000_000,
+    )
+    assert controller.run() == "inference_timeout"
+    assert len(backend.steps) == 3
+    assert backend.holds == []
+
+
+def test_inference_audit_records_result_provenance_and_legacy_noise_mode(tmp_path):
+    """Audit provenance must describe the actual worker input, not a policy guess."""
+    clock = ManualClock()
+    clock.value = 1_000
+    provenance_result = InferenceResult(
+        chunk=np.zeros((50, 7), dtype=np.float32),
+        observed_ns=900,
+        started_ns=950,
+        finished_ns=990,
+        requested_ns=800,
+        cam1_captured_ns=700,
+        cam2_captured_ns=750,
+        input_state=np.arange(7, dtype=np.float32),
+        fixed_diffusion_noise_seed=17,
+    )
+    provenance_root = tmp_path / "provenance"
+    provenance_controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=FakeWorker(provenance_result),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=provenance_root,
+        monotonic_ns=clock,
+        sleep=lambda _seconds: None,
+    )
+    assert provenance_controller.run(max_ticks=1) == "tick_limit"
+    event = next(
+        event
+        for event in read_events(provenance_root)
+        if event["event"] == "inference_result"
+    )
+    assert event["requested_ns"] == 800
+    assert event["cam1_captured_ns"] == 700
+    assert event["cam2_captured_ns"] == 750
+    assert event["input_state"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    assert event["fixed_diffusion_noise_seed"] == 17
+    assert event["noise_mode"] == "fixed_per_worker"
+    assert event["cam1_age_ns"] == 300
+    assert event["cam2_age_ns"] == 250
+    assert event["camera_skew_ns"] == 50
+
+    legacy_root = tmp_path / "legacy"
+    legacy_controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=legacy_root,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+    assert legacy_controller.run(max_ticks=1) == "tick_limit"
+    legacy_event = next(
+        event
+        for event in read_events(legacy_root)
+        if event["event"] == "inference_result"
+    )
+    assert legacy_event["noise_mode"] == "fresh_per_inference"
+
+
 def test_controller_waits_for_worker_ready_before_connecting(tmp_path):
     """A live CUDA child still loading ONNX must block RTDE connection."""
     worker = PendingThenReadyWorker(valid_result())
@@ -949,6 +1069,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="smolvla-controller-") as root:
         path = Path(root)
         test_dry_run_records_would_send_without_gripper_write(path)
+        test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(path)
+        test_diagnostic_servo_hold_times_out_when_inference_stalls(path)
+        test_inference_audit_records_result_provenance_and_legacy_noise_mode(path)
         test_controller_waits_for_worker_ready_before_connecting(path)
         test_operator_stop_beats_worker_startup_interrupt(path)
         test_operator_stop_before_ready_never_connects_rtde(path)
