@@ -71,6 +71,19 @@ rg -n '"event": "(state|stop|inference_result)"|sensor_not_ready|inference_timeo
   "$latest/events.jsonl"
 ```
 
+审计验收清单：
+
+1. 每个 `dispatch` 都必须包含 `action_time_ns`、`block_id`、`blend_weight`、
+   `outgoing_joint_target`、`incoming_joint_target`、`blended_joint_target`、
+   `filtered_joint_target` 和 `measured_q`。
+2. 在每个动作块过渡中，`blend_weight` 必须从 0 开始、单调上升，并在 200 ms 内达到 1；除非有
+   更新的动作块抢占该过渡。
+3. 比较每次 `block_id` 变化前后的相邻 `blended_joint_target`；不得出现直接替换造成的 2–11°
+   跳变。
+4. 确认没有 `sensor_not_ready`、`inference_timeout`、`backend_rejected` 或
+   `controller_error` 事件结束本次运行，且 `dispatch` 节奏保持在约 20 ms。
+5. 将任何 floor-veto/hold 区间视为独立的安全事件；不能把它当作正常动作块混合正确的证据。
+
 通过条件：最终原因为 `runtime_timeout`，且日志中没有 `sensor_not_ready`、
 `inference_timeout`、`backend_rejected` 或 `controller_error`。dry-run 的 dispatch 事件必须带有
 `"would_send": true`。
