@@ -254,13 +254,16 @@ def test_dry_run_records_would_send_without_gripper_write(tmp_path):
 def test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(tmp_path):
     """The diagnostic must exercise servoJ through the safety backend only."""
     backend = FakeBackend()
+    safe_target = np.array([0.31, -0.42, 0.53, -0.64, 0.75, -0.86])
+    backend.last_safe_joint_target = safe_target
+    measured_state = np.array([0.11, -0.12, 0.13, -0.14, 0.15, -0.16, 0.7])
     clock = ManualClock()
     audit_root = tmp_path / "diagnostic_servo_hold"
     controller = AutonomyController(
         backend=backend,
         frames=ReadyFrames(),
         worker=FakeWorker(valid_result()),
-        state_reader=lambda: np.zeros(7, np.float32),
+        state_reader=lambda: measured_state,
         mode=RunMode.EXECUTING,
         audit_root=audit_root,
         diagnostic_servo_hold=True,
@@ -270,7 +273,7 @@ def test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(t
     assert controller.run(max_ticks=3) == "tick_limit"
     assert len(backend.steps) == 3
     assert all(
-        np.array_equal(step[1], np.zeros(6)) and step[2] is None
+        np.array_equal(step[1], safe_target) and step[2] is None
         for step in backend.steps
     )
     assert backend.holds == []
@@ -282,6 +285,7 @@ def test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(t
     assert all(
         event["gripper_ctrl"] is None
         and event["gripper_applied"] is False
+        and event["gripper_permission"] is None
         and event["gripper_applied_ctrl"] is None
         for event in dispatches
     )
