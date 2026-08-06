@@ -83,12 +83,16 @@ def test_inference_result_preserves_request_input_provenance():
         cam2_captured_ns=102,
         input_state=input_state,
         fixed_diffusion_noise_seed=7,
+        request_id=77,
+        image_enqueued=True,
     )
     assert result.requested_ns == 104
     assert result.cam1_captured_ns == 101
     assert result.cam2_captured_ns == 102
     assert np.array_equal(result.input_state, np.arange(7, dtype=np.float32))
     assert result.fixed_diffusion_noise_seed == 7
+    assert result.request_id == 77
+    assert result.image_enqueued is True
 
 
 def test_worker_handle_surfaces_child_startup_failure():
@@ -231,6 +235,26 @@ def test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
         mailbox.close()
 
 
+def test_shared_observation_mailbox_preserves_request_id_in_snapshot():
+    context = worker_module.mp.get_context("spawn")
+    mailbox = SharedObservationMailbox.create(context)
+    try:
+        rgb = np.zeros((480, 640, 3), dtype=np.uint8)
+        request = InferenceRequest(
+            observation=Observation(
+                CameraFrame(rgb, 101), CameraFrame(rgb, 102),
+                np.arange(7, dtype=np.float32), observed_ns=103,
+            ),
+            requested_ns=104,
+            request_id=77,
+        )
+        assert mailbox.publish(request) is True
+        _sequence, restored = mailbox.snapshot_after(0)
+        assert restored.request_id == 77
+    finally:
+        mailbox.close()
+
+
 def test_shared_observation_mailbox_attaches_in_a_spawned_child():
     context = worker_module.mp.get_context("spawn")
     mailbox = SharedObservationMailbox.create(context)
@@ -338,6 +362,7 @@ if __name__ == "__main__":
     test_worker_handle_reports_live_startup_as_pending()
     test_worker_launch_inherits_cuda_libraries_before_spawn()
     test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
+    test_shared_observation_mailbox_preserves_request_id_in_snapshot()
     test_shared_observation_mailbox_attaches_in_a_spawned_child()
     test_shared_observation_mailbox_drops_a_busy_publish_without_blocking()
     if args.models:

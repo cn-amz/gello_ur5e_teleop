@@ -45,6 +45,7 @@ class SharedObservationDescriptor:
     cam2_captured_ns: object
     observed_ns: object
     requested_ns: object
+    request_id: object
 
 
 class SharedObservationMailbox:
@@ -105,6 +106,7 @@ class SharedObservationMailbox:
                 cam2_captured_ns=context.Value("q", 0),
                 observed_ns=context.Value("q", 0),
                 requested_ns=context.Value("q", 0),
+                request_id=context.Value("q", 0),
             )
             return cls(*blocks, descriptor, owner=True)
         except BaseException:
@@ -153,6 +155,7 @@ class SharedObservationMailbox:
             self._descriptor.cam2_captured_ns.value = int(observation.cam2.captured_ns)
             self._descriptor.observed_ns.value = int(observation.observed_ns)
             self._descriptor.requested_ns.value = int(request.requested_ns)
+            self._descriptor.request_id.value = int(request.request_id)
             self._descriptor.sequence.value += 1
             return True
         finally:
@@ -171,6 +174,7 @@ class SharedObservationMailbox:
             cam2_captured_ns = int(self._descriptor.cam2_captured_ns.value)
             observed_ns = int(self._descriptor.observed_ns.value)
             requested_ns = int(self._descriptor.requested_ns.value)
+            request_id = int(self._descriptor.request_id.value)
         return newest, InferenceRequest(
             observation=Observation(
                 CameraFrame(cam1, cam1_captured_ns),
@@ -179,6 +183,7 @@ class SharedObservationMailbox:
                 observed_ns,
             ),
             requested_ns=requested_ns,
+            request_id=request_id,
         )
 
     def close(self):
@@ -285,6 +290,7 @@ def _worker_main(
                     cam2_captured_ns=request.observation.cam2.captured_ns,
                     input_state=request.observation.state.copy(),
                     fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
+                    request_id=request.request_id,
                 ),
             )
     except BaseException:
