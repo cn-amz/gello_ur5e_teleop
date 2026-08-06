@@ -178,10 +178,10 @@ python -m smolvla_edge_deploy.edge.autonomy \
 任何异常立刻按 `Ctrl+C`；若有碰撞风险或姿态异常，优先使用实体急停。执行结束后先保存并检查
 `autonomy_runs/run_*/events.jsonl`，再决定是否重复执行。
 
-## 4. 记录运行包（仅由操作员现场手动执行）
+### 同时录制运行包（只增加一个参数）
 
-仅当第 1、2、3 节均已通过，且操作员在现场确认场景、急停和示教器状态后，才可手动启动带记录的
-真机执行。以下命令会真实下发机械臂动作，不得由脚本、定时器或远程会话代为执行：
+如需在同一次真机推理/下发中记录模型预测、实际关节执行点和双相机 JPEG，只需在上面的真机命令
+末尾增加 `--record-runtime-package`：
 
 ```bash
 python -m smolvla_edge_deploy.edge.autonomy \
@@ -190,27 +190,15 @@ python -m smolvla_edge_deploy.edge.autonomy \
   --record-runtime-package
 ```
 
-运行包默认写入 `/media/kaly-guo/gello_data/smolvla_diagnostics`。双相机 JPEG 仅在一轮推理完成时
-保存，预计占用约 30–120 MB/min；操作员必须在启动前确认该路径可写且剩余空间充足。停止执行后，
-检查最新运行包的清单、汇总、推理数组和控制数组：
+这仍是**真实机械臂下发**，只应由现场操作员在第 1、2、3 节通过并确认场景、急停和示教器状态后
+手动启动。运行包默认写入 `/media/kaly-guo/gello_data/smolvla_diagnostics`；双相机 JPEG 仅在每轮
+推理完成时保存，预计占用约 30–120 MB/min。启动前确认该路径可写且空间充足。
 
-```bash
-export latest=$(ls -dt /media/kaly-guo/gello_data/smolvla_diagnostics/run_* | head -1)
-find "$latest" -maxdepth 2 -type f | sort
-python - <<'PY'
-import json, numpy as np, os
-root = os.environ["latest"]
-print(json.load(open(root + "/summary.json")))
-print(np.load(root + "/inference.npz")["raw_action_chunk"].shape)
-print(np.load(root + "/control.npz")["filtered_joint_target"].shape)
-PY
-```
+## 4. 查看录制结果（离线只读）
 
-### 4.1 录制后 TCP 轨迹分析（离线只读）
-
-下列工具完全离线、只读：它使用记录的 `measured_q` 在真实 RTDE `base_link` 坐标中重建
-`gripper_pinch`，不会连接或控制 RTDE、相机、夹爪或推理工作进程。报告刻意写入 `/tmp`，因为录制后
-数据盘可能会以只读方式挂载。
+停止真机执行后，以下命令只读取最新运行包并把分析报告写入 `/tmp`；不会连接或控制 RTDE、相机、
+夹爪或推理工作进程。`measured_q` 经正运动学重建的是实际 `gripper_pinch` TCP，坐标为真实 UR5e
+`base_link`，单位为米。
 
 ```bash
 export RUN=$(ls -dt /media/kaly-guo/gello_data/smolvla_diagnostics/run_* | head -1)
@@ -220,6 +208,31 @@ export REPORT="/tmp/$(basename "$RUN")_analysis_$(date +%s%N)"
   --run "$RUN" --output "$REPORT"
 eog "$REPORT/tcp_trajectory.svg"
 eog "$REPORT/joint_tracking.svg"
+```
+
+图和数值的含义：
+
+1. `tcp_trajectory.svg`：黑线是由 RTDE 实测关节角重建的实际 TCP 路径；绿色圆点是开始点，红色
+   圆点是结束点。上排为 XY、XZ、YZ 三个等比例投影；下排分别是 X、Y、Z 随时间的变化。若末端
+   循环往复，通常会在投影中形成反复折返，并在时间曲线中出现规律性的上/下摆动。
+2. `joint_tracking.svg`：每行一个关节。蓝线 `policy blended` 是块间融合后的策略目标（安全过滤前），
+   橙线 `safety filtered` 是经过速度、加速度、限位和地面检查后的下发目标，绿线 `RTDE measured`
+   是机械臂实际关节角。蓝线已往复说明策略/块衔接是来源；蓝线平稳而橙线新增往复才说明安全过滤
+   路径引入了变化；蓝、橙线均平稳而只有绿线明显往复，则更像机械臂跟踪或外部扰动。
+3. `summary.json`：记录样本数、时长、TCP 起终点、总路径长度、每周期 TCP 位移/速度，以及滤波
+   目标与实测关节角的平均、95% 和最大绝对误差。可用 `cat "$REPORT/summary.json"` 查看。
+
+如需查看原始文件结构和数值数组：
+
+```bash
+find "$RUN" -maxdepth 2 -type f | sort
+/home/kaly-guo/anaconda3/envs/smolvla_ur5e/bin/python - "$RUN" <<'PY'
+import json, numpy as np, sys
+root = sys.argv[1]
+print(json.load(open(root + "/summary.json")))
+print(np.load(root + "/inference.npz")["raw_action_chunk"].shape)
+print(np.load(root + "/control.npz")["filtered_joint_target"].shape)
+PY
 ```
 
 ## 5. 闭环往复诊断（仅由操作员手动短时执行）
