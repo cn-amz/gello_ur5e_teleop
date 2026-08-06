@@ -106,6 +106,16 @@ def test_image_recorder_drops_full_queue_without_waiting(tmp_path):
     assert images.dropped_pairs == 1
 
 
+def test_image_recorder_rejects_nonstandard_jpeg_quality(tmp_path):
+    try:
+        InferenceImageRecorder(tmp_path, jpeg_quality=95)
+    except ValueError as exc:
+        assert "80" in str(exc)
+    else:
+        raise AssertionError("runtime packages require JPEG quality 80")
+    assert not (tmp_path / "image_summary.json").exists()
+
+
 def test_image_recorder_records_encoder_failure_in_summary(tmp_path):
     (tmp_path / "frames" / "cam1").mkdir(parents=True)
     (tmp_path / "frames" / "cam2").mkdir(parents=True)
@@ -140,6 +150,7 @@ if __name__ == "__main__":
         images_root.mkdir()
         test_image_recorder_writes_two_jpegs_named_by_request_id(images_root)
         test_image_recorder_drops_full_queue_without_waiting(root / "backpressure")
+        test_image_recorder_rejects_nonstandard_jpeg_quality(root / "quality")
         failure_root = root / "failure"
         failure_root.mkdir()
         test_image_recorder_records_encoder_failure_in_summary(failure_root)

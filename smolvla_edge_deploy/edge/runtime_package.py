@@ -51,6 +51,7 @@ CONTROL_FIELDS = (
 )
 
 _CONTROL_EVENT_TYPES = {"dispatch", "servo_hold_dispatch", "hold"}
+_JPEG_QUALITY = 80
 _STOP = object()
 
 
@@ -341,7 +342,9 @@ class InferenceImageRecorder:
         jpeg_quality: int = 80,
     ) -> None:
         self.package_path = Path(package_path)
-        self.jpeg_quality = int(jpeg_quality)
+        if jpeg_quality != _JPEG_QUALITY:
+            raise ValueError("runtime package JPEG quality must be 80")
+        self.jpeg_quality = _JPEG_QUALITY
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=max_pairs)
         self._thread: threading.Thread | None = None
         self._cv2: Any = None
