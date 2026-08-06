@@ -186,7 +186,11 @@ class RuntimePackageRecorder:
 
     def record_worker_shutdown(self, status: Any) -> None:
         """Attach child image-drain state to the parent-visible summary."""
-        complete = getattr(status, "image_drain_complete", None)
+        complete = (
+            status
+            if isinstance(status, bool)
+            else getattr(status, "image_drain_complete", None)
+        )
         if complete is not None:
             self.worker_image_drain_complete = bool(complete)
 

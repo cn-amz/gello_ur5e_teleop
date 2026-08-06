@@ -67,6 +67,7 @@ class AutonomyController:
         self.stop_requested = stop_requested
         self.diagnostic_servo_hold = bool(diagnostic_servo_hold)
         self.runtime_package = runtime_package
+        self.runtime_package_shutdown_status = None
         self._servo_hold_target = None
         self._next_request_id = 1
         self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
@@ -264,13 +265,22 @@ class AutonomyController:
             self.state = RunState.STOPPED
             if connected:
                 self.backend.disengage()
-            worker_shutdown_status = self.worker.close()
+            worker_shutdown_status = None
+            worker_shutdown_error = None
+            try:
+                worker_shutdown_status = self.worker.close()
+            except Exception as exc:
+                worker_shutdown_error = f"{type(exc).__name__}: {exc}"
             if self.runtime_package is None:
                 self.backend.close()
                 if audit_started:
                     try:
                         self._write(
-                            audit, "state", state=self.state.value, reason=reason
+                            audit,
+                            "state",
+                            state=self.state.value,
+                            reason=reason,
+                            worker_shutdown_error=worker_shutdown_error,
                         )
                     finally:
                         audit.close()
@@ -278,7 +288,11 @@ class AutonomyController:
                 try:
                     if audit_started:
                         self._write(
-                            audit, "state", state=self.state.value, reason=reason
+                            audit,
+                            "state",
+                            state=self.state.value,
+                            reason=reason,
+                            worker_shutdown_error=worker_shutdown_error,
                         )
                 finally:
                     record_worker_shutdown = getattr(
@@ -288,13 +302,46 @@ class AutonomyController:
                     )
                     if callable(record_worker_shutdown):
                         try:
-                            record_worker_shutdown(worker_shutdown_status)
+                            record_worker_shutdown(
+                                False
+                                if worker_shutdown_error is not None
+                                else worker_shutdown_status
+                            )
                         except Exception:
                             pass
                     try:
-                        self.runtime_package.close(reason)
+                        self.runtime_package_shutdown_status = (
+                            self.runtime_package.close(reason)
+                        )
                     except Exception:
                         pass
+                    package_status = self.runtime_package_shutdown_status
+                    if (
+                        audit_started
+                        and package_status is not None
+                        and (
+                            bool(getattr(package_status, "timed_out", False))
+                            or bool(getattr(package_status, "incomplete", False))
+                        )
+                    ):
+                        try:
+                            audit.write({
+                                "event": "runtime_package_shutdown",
+                                "monotonic_ns": self.monotonic_ns(),
+                                "mode": self.mode.value,
+                                "would_send": self.mode is RunMode.DRY_RUN,
+                                "complete": bool(
+                                    getattr(package_status, "complete", False)
+                                ),
+                                "timed_out": bool(
+                                    getattr(package_status, "timed_out", False)
+                                ),
+                                "incomplete": bool(
+                                    getattr(package_status, "incomplete", True)
+                                ),
+                            })
+                        except Exception:
+                            pass
                     self.backend.close()
                     if audit_started:
                         audit.close()

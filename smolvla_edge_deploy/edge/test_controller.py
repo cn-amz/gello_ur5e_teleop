@@ -609,6 +609,7 @@ def test_controller_closes_worker_then_package_before_backend(tmp_path):
 
 def test_stalled_runtime_writer_timeout_allows_controller_cleanup(tmp_path):
     order = []
+    audit_events = []
     release = threading.Event()
     writer_entered = threading.Event()
 
@@ -620,6 +621,7 @@ def test_stalled_runtime_writer_timeout_allows_controller_cleanup(tmp_path):
             return None
 
         def write(self, event):
+            audit_events.append(dict(event))
             if event.get("state") == "stopped":
                 order.append("stopped_event")
 
@@ -692,6 +694,15 @@ def test_stalled_runtime_writer_timeout_allows_controller_cleanup(tmp_path):
         run_thread.start()
         assert writer_entered.wait(timeout=1.0)
         completed_before_release = finished.wait(timeout=0.5)
+        assert completed_before_release is True
+        assert recorder.shutdown_status.timed_out is True
+        assert recorder.shutdown_status.incomplete is True
+        shutdown_event = next(
+            event for event in audit_events
+            if event.get("event") == "runtime_package_shutdown"
+        )
+        assert shutdown_event["timed_out"] is True
+        assert shutdown_event["incomplete"] is True
     finally:
         release.set()
         run_thread.join(timeout=1.0)
@@ -699,7 +710,6 @@ def test_stalled_runtime_writer_timeout_allows_controller_cleanup(tmp_path):
             recorder._thread.join(timeout=1.0)
         controller_module.JsonlAuditWriter = original_audit_writer
 
-    assert completed_before_release is True
     assert outcome["reason"] == "tick_limit"
     assert backend.disengaged is True
     assert backend.closed is True
@@ -711,6 +721,76 @@ def test_stalled_runtime_writer_timeout_allows_controller_cleanup(tmp_path):
         "stopped_event",
         "package_close_start",
         "package_close_return",
+        "backend_close",
+        "audit_close",
+    ]
+    summary = json.loads((package_path / "summary.json").read_text())
+    assert summary["worker_image_drain_status"] == "incomplete"
+
+
+def test_worker_close_failure_cannot_skip_remaining_cleanup(tmp_path):
+    order = []
+
+    class OrderedAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            if event.get("state") == "stopped":
+                order.append("stopped_event")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedBackend(FakeBackend):
+        def disengage(self):
+            super().disengage()
+            order.append("disengage")
+
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    class ThrowingWorker(FakeWorker):
+        def close(self):
+            self.closed = True
+            order.append("worker_close")
+            raise RuntimeError("worker cleanup failed")
+
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package_path = package.start()
+    backend = OrderedBackend()
+    worker = ThrowingWorker()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, dtype=np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = OrderedAudit
+    try:
+        reason = controller.run(max_ticks=1)
+    finally:
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert reason == "tick_limit"
+    assert backend.disengaged is True
+    assert backend.closed is True
+    assert order == [
+        "disengage",
+        "worker_close",
+        "stopped_event",
         "backend_close",
         "audit_close",
     ]
@@ -1800,6 +1880,9 @@ if __name__ == "__main__":
         )
         test_stalled_runtime_writer_timeout_allows_controller_cleanup(
             path / "runtime_stalled_close"
+        )
+        test_worker_close_failure_cannot_skip_remaining_cleanup(
+            path / "worker_close_failure"
         )
         test_default_controller_closes_backend_before_failing_final_audit(
             path / "default_close_order"
