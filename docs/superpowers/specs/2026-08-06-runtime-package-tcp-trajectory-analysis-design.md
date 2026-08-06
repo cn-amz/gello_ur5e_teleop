@@ -43,9 +43,11 @@ control.npz
 The script loads the same `scene_ur5e_gripper.xml` and applies the same AG95
 and D435i mount functions as the autonomy runner.  For each retained joint
 row, it calls `mujoco.mj_kinematics`, obtains `gripper_pinch` in world
-coordinates, and converts it with `base_rot.T @ (tcp_world - base_pos)`.  The
-result is the same real-base convention used by the existing FK checker; the
-gripper-pinch position includes the physical TCP offset.
+coordinates, and converts it with
+`(base_rot @ Rz(pi)).T @ (tcp_world - base_pos)`.  The `Rz(pi)` term is
+required: the menagerie `base` body is the URDF `base` frame, while RTDE uses
+`base_link`, whose X/Y axes differ by 180 degrees.  The gripper-pinch
+position includes the physical TCP offset.
 
 ## Command-line interface
 
