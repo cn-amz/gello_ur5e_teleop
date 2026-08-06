@@ -163,13 +163,16 @@ class AutonomyController:
                 dispatch_ns = self.monotonic_ns()
                 if result is not None:
                     if self.runtime_package is not None:
-                        self.runtime_package.record_inference(
-                            result,
-                            dispatch_ns=dispatch_ns,
-                            image_enqueued=bool(
-                                getattr(result, "image_enqueued", False)
-                            ),
-                        )
+                        try:
+                            self.runtime_package.record_inference(
+                                result,
+                                dispatch_ns=dispatch_ns,
+                                image_enqueued=bool(
+                                    getattr(result, "image_enqueued", False)
+                                ),
+                            )
+                        except Exception:
+                            pass
                     latency_ns = dispatch_ns - result.observed_ns
                     if latency_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
@@ -255,13 +258,25 @@ class AutonomyController:
             if connected:
                 self.backend.disengage()
             self.worker.close()
-            if audit_started:
-                self._write(audit, "state", state=self.state.value, reason=reason)
-            if self.runtime_package is not None:
-                self.runtime_package.close(reason)
-            self.backend.close()
-            if audit_started:
-                audit.close()
+            if self.runtime_package is None:
+                self.backend.close()
+                if audit_started:
+                    try:
+                        self._write(
+                            audit, "state", state=self.state.value, reason=reason
+                        )
+                    finally:
+                        audit.close()
+            else:
+                if audit_started:
+                    self._write(audit, "state", state=self.state.value, reason=reason)
+                try:
+                    self.runtime_package.close(reason)
+                except Exception:
+                    pass
+                self.backend.close()
+                if audit_started:
+                    audit.close()
         return reason
 
     def _dispatch(self, audit, action, *, selection=None, measured_q=None):
@@ -488,4 +503,7 @@ class AutonomyController:
         }
         audit.write(record)
         if self.runtime_package is not None:
-            self.runtime_package.record_event(record)
+            try:
+                self.runtime_package.record_event(record)
+            except Exception:
+                pass

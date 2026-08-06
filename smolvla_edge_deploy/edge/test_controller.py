@@ -16,6 +16,7 @@ from smolvla_edge_deploy.edge.autonomy_types import (
     Observation,
     SensorNotReady,
 )
+import smolvla_edge_deploy.edge.controller as controller_module
 from smolvla_edge_deploy.edge.controller import AutonomyController, RunMode
 from smolvla_edge_deploy.edge.autonomy import RobotStateReader
 from smolvla_edge_deploy.edge.runtime_package import RuntimePackageRecorder
@@ -209,6 +210,37 @@ class MemoryAudit:
         self.events.append(dict(event))
 
 
+class ThrowingRuntimePackage:
+    def __init__(self, *, fail_inference=False, fail_event=False,
+                 fail_close=False, order=None):
+        self.fail_inference = fail_inference
+        self.fail_event = fail_event
+        self.fail_close = fail_close
+        self.order = order
+        self.inference_calls = []
+        self.events = []
+        self.close_reasons = []
+
+    def record_inference(self, result, *, dispatch_ns, image_enqueued):
+        self.inference_calls.append((result, dispatch_ns, image_enqueued))
+        if self.fail_inference:
+            raise RuntimeError("record inference failed")
+
+    def record_event(self, event):
+        self.events.append(dict(event))
+        if self.order is not None and event.get("state") == "stopped":
+            self.order.append("stopped_event")
+        if self.fail_event:
+            raise RuntimeError("record event failed")
+
+    def close(self, reason):
+        self.close_reasons.append(reason)
+        if self.order is not None:
+            self.order.append("package_close")
+        if self.fail_close:
+            raise RuntimeError("package close failed")
+
+
 def valid_result():
     return InferenceResult(
         chunk=np.zeros((50, 7), dtype=np.float32),
@@ -329,6 +361,7 @@ def test_controller_records_each_diagnostic_servo_hold_without_gripper(tmp_path)
     assert inference["request_id"].tolist() == [10]
     assert control["event_type"].tolist() == ["servo_hold_dispatch"] * 3
     assert np.isnan(control["gripper_ctrl"]).all()
+    assert np.isnan(control["raw_action"][:, 6]).all()
     assert all(step[2] is None for step in backend.steps)
 
 
@@ -480,6 +513,176 @@ def test_controller_closes_worker_then_package_before_backend(tmp_path):
     assert order == [
         "worker_close", "stopped_event", "package_close", "backend_close"
     ]
+
+
+def test_default_controller_closes_backend_before_failing_final_audit(tmp_path):
+    order = []
+
+    class FailingFinalAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            if event.get("state") == "stopped":
+                order.append("stopped_audit")
+                raise RuntimeError("final audit failed")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+
+    class OrderedBackend(FakeBackend):
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = FailingFinalAudit
+    try:
+        controller = AutonomyController(
+            backend=OrderedBackend(),
+            frames=ReadyFrames(),
+            worker=OrderedWorker(),
+            state_reader=lambda: np.zeros(7, np.float32),
+            mode=RunMode.DRY_RUN,
+            audit_root=tmp_path,
+            monotonic_ns=ManualClock(),
+            sleep=lambda _seconds: None,
+        )
+        raised = None
+        try:
+            controller.run(max_ticks=1)
+        except RuntimeError as exc:
+            raised = str(exc)
+    finally:
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert raised == "final audit failed"
+    assert order == [
+        "worker_close", "backend_close", "stopped_audit", "audit_close"
+    ], order
+
+
+def test_record_inference_failure_preserves_stale_stop_reason_and_cleanup(tmp_path):
+    recorder = ThrowingRuntimePackage(fail_inference=True)
+    backend = FakeBackend()
+    worker = FakeWorker(InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+        request_id=92,
+    ))
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        runtime_package=recorder,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _seconds: None,
+        max_sensor_to_result_ns=1,
+    )
+
+    assert controller.run(max_ticks=1) == "inference_timeout"
+    assert len(recorder.inference_calls) == 1
+    assert recorder.close_reasons == ["inference_timeout"]
+    assert worker.closed is True
+    assert backend.closed is True
+
+
+def test_record_event_failure_is_ignored_after_primary_audit_write(tmp_path):
+    recorder = ThrowingRuntimePackage(fail_event=True)
+    backend = FakeBackend()
+    worker = FakeWorker()
+    audit_root = tmp_path / "audit"
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=audit_root,
+        runtime_package=recorder,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=1) == "tick_limit"
+
+    events = read_events(audit_root)
+    assert events[-1]["state"] == "stopped"
+    assert recorder.events[-1]["state"] == "stopped"
+    assert recorder.close_reasons == ["tick_limit"]
+    assert worker.closed is True
+    assert backend.closed is True
+
+
+def test_package_close_failure_cannot_skip_backend_or_audit_cleanup(tmp_path):
+    order = []
+
+    class OrderedAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            if event.get("state") == "stopped":
+                order.append("stopped_audit")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+
+    class OrderedBackend(FakeBackend):
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    recorder = ThrowingRuntimePackage(fail_close=True, order=order)
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = OrderedAudit
+    try:
+        backend = OrderedBackend()
+        worker = OrderedWorker()
+        controller = AutonomyController(
+            backend=backend,
+            frames=ReadyFrames(),
+            worker=worker,
+            state_reader=lambda: np.zeros(7, np.float32),
+            mode=RunMode.DRY_RUN,
+            audit_root=tmp_path,
+            runtime_package=recorder,
+            monotonic_ns=ManualClock(),
+            sleep=lambda _seconds: None,
+        )
+        reason = controller.run(max_ticks=1)
+    finally:
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert reason == "tick_limit"
+    assert recorder.close_reasons == ["tick_limit"]
+    assert order == [
+        "worker_close", "stopped_audit", "stopped_event", "package_close",
+        "backend_close", "audit_close",
+    ], order
+    assert worker.closed is True
+    assert backend.closed is True
 
 
 def test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(tmp_path):
@@ -1325,6 +1528,18 @@ if __name__ == "__main__":
         )
         test_controller_closes_worker_then_package_before_backend(
             path / "runtime_close_order"
+        )
+        test_default_controller_closes_backend_before_failing_final_audit(
+            path / "default_close_order"
+        )
+        test_record_inference_failure_preserves_stale_stop_reason_and_cleanup(
+            path / "throwing_inference_recorder"
+        )
+        test_record_event_failure_is_ignored_after_primary_audit_write(
+            path / "throwing_event_recorder"
+        )
+        test_package_close_failure_cannot_skip_backend_or_audit_cleanup(
+            path / "throwing_close_recorder"
         )
         test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(path)
         test_diagnostic_servo_hold_times_out_when_inference_stalls(path)
