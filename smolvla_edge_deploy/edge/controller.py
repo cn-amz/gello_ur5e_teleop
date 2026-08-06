@@ -268,15 +268,19 @@ class AutonomyController:
                     finally:
                         audit.close()
             else:
-                if audit_started:
-                    self._write(audit, "state", state=self.state.value, reason=reason)
                 try:
-                    self.runtime_package.close(reason)
-                except Exception:
-                    pass
-                self.backend.close()
-                if audit_started:
-                    audit.close()
+                    if audit_started:
+                        self._write(
+                            audit, "state", state=self.state.value, reason=reason
+                        )
+                finally:
+                    try:
+                        self.runtime_package.close(reason)
+                    except Exception:
+                        pass
+                    self.backend.close()
+                    if audit_started:
+                        audit.close()
         return reason
 
     def _dispatch(self, audit, action, *, selection=None, measured_q=None):

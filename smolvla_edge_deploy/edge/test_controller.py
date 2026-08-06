@@ -685,6 +685,69 @@ def test_package_close_failure_cannot_skip_backend_or_audit_cleanup(tmp_path):
     assert backend.closed is True
 
 
+def test_package_controller_cleans_up_after_failing_final_audit(tmp_path):
+    order = []
+
+    class FailingFinalAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            if event.get("state") == "stopped":
+                order.append("stopped_audit")
+                raise RuntimeError("final audit failed")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+
+    class OrderedBackend(FakeBackend):
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    recorder = ThrowingRuntimePackage(order=order)
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = FailingFinalAudit
+    try:
+        backend = OrderedBackend()
+        worker = OrderedWorker()
+        controller = AutonomyController(
+            backend=backend,
+            frames=ReadyFrames(),
+            worker=worker,
+            state_reader=lambda: np.zeros(7, np.float32),
+            mode=RunMode.DRY_RUN,
+            audit_root=tmp_path,
+            runtime_package=recorder,
+            monotonic_ns=ManualClock(),
+            sleep=lambda _seconds: None,
+        )
+        raised = None
+        try:
+            controller.run(max_ticks=1)
+        except RuntimeError as exc:
+            raised = str(exc)
+    finally:
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert raised == "final audit failed"
+    assert recorder.close_reasons == ["tick_limit"]
+    assert order == [
+        "worker_close", "stopped_audit", "package_close", "backend_close",
+        "audit_close",
+    ], order
+    assert worker.closed is True
+    assert backend.closed is True
+
+
 def test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(tmp_path):
     """The diagnostic must exercise servoJ through the safety backend only."""
     backend = FakeBackend()
@@ -1540,6 +1603,9 @@ if __name__ == "__main__":
         )
         test_package_close_failure_cannot_skip_backend_or_audit_cleanup(
             path / "throwing_close_recorder"
+        )
+        test_package_controller_cleans_up_after_failing_final_audit(
+            path / "package_final_audit_failure"
         )
         test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(path)
         test_diagnostic_servo_hold_times_out_when_inference_stalls(path)
