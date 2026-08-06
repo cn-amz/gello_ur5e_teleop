@@ -12,6 +12,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from smolvla_edge_deploy.edge.inference_worker import (
+    FixedDiffusionNoise,
     InferenceWorkerHandle,
     SharedObservationMailbox,
     create_latest_mailboxes,
@@ -23,6 +24,7 @@ from smolvla_edge_deploy.edge import inference_worker as worker_module
 from smolvla_edge_deploy.edge.autonomy_types import (
     CameraFrame,
     InferenceRequest,
+    InferenceResult,
     Observation,
 )
 
@@ -53,6 +55,84 @@ def test_replace_latest_discards_stale_request():
         assert take_latest(queue) == "new"
     finally:
         manager.shutdown()
+
+
+def test_fixed_diffusion_noise_reuses_one_float32_sample_per_worker():
+    source = FixedDiffusionNoise(seed=7, chunk=50, max_action_dim=32)
+    first = source.for_inference()
+    second = source.for_inference()
+    assert first is second
+    assert first.shape == (1, 50, 32)
+    assert first.dtype == np.float32
+    assert np.array_equal(first, FixedDiffusionNoise(7, 50, 32).for_inference())
+
+
+def test_fresh_diffusion_noise_source_preserves_runtime_default_sampling():
+    assert FixedDiffusionNoise(None, 50, 32).for_inference() is None
+
+
+def test_inference_result_preserves_request_input_provenance():
+    input_state = np.arange(7, dtype=np.float32)
+    result = InferenceResult(
+        chunk=np.zeros((50, 7), dtype=np.float32),
+        observed_ns=103,
+        started_ns=105,
+        finished_ns=106,
+        requested_ns=104,
+        cam1_captured_ns=101,
+        cam2_captured_ns=102,
+        input_state=input_state,
+        fixed_diffusion_noise_seed=7,
+        request_id=77,
+        image_enqueued=True,
+    )
+    assert result.requested_ns == 104
+    assert result.cam1_captured_ns == 101
+    assert result.cam2_captured_ns == 102
+    assert np.array_equal(result.input_state, np.arange(7, dtype=np.float32))
+    assert result.fixed_diffusion_noise_seed == 7
+    assert result.request_id == 77
+    assert result.image_enqueued is True
+
+
+def test_worker_records_the_snapshot_images_with_its_request_id():
+    class Images:
+        def __init__(self):
+            self.calls = []
+
+        def offer(self, request_id, cam1, cam2):
+            self.calls.append((request_id, cam1.copy(), cam2.copy()))
+            return True
+
+    images = Images()
+    request = InferenceRequest(
+        Observation(
+            CameraFrame(np.full((2, 2, 3), 1, np.uint8), 1),
+            CameraFrame(np.full((2, 2, 3), 2, np.uint8), 2),
+            np.zeros(7, np.float32),
+            3,
+        ),
+        requested_ns=4,
+        request_id=55,
+    )
+    assert worker_module._record_inference_images(images, request) is True
+    assert images.calls[0][0] == 55
+    assert images.calls[0][1][0, 0, 0] == 1
+    assert images.calls[0][2][0, 0, 0] == 2
+
+
+def test_worker_skips_image_recording_without_a_runtime_package():
+    request = InferenceRequest(
+        Observation(
+            CameraFrame(np.zeros((2, 2, 3), np.uint8), 1),
+            CameraFrame(np.zeros((2, 2, 3), np.uint8), 2),
+            np.zeros(7, np.float32),
+            3,
+        ),
+        requested_ns=4,
+        request_id=55,
+    )
+    assert worker_module._record_inference_images(None, request) is False
 
 
 def test_worker_handle_surfaces_child_startup_failure():
@@ -88,6 +168,73 @@ def test_worker_handle_reports_live_startup_as_pending():
         stop_event=None,
     )
     assert handle.raise_if_failed(timeout_s=0.001) is False
+
+
+def test_worker_handle_reports_incomplete_image_drain_after_shutdown_timeout():
+    class FakeManager:
+        def __init__(self):
+            self.shutdown_called = False
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+    class FakeObservations:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeStopEvent:
+        def __init__(self):
+            self.set_called = False
+
+        def set(self):
+            self.set_called = True
+
+    class StalledProcess:
+        def __init__(self):
+            self.alive = True
+            self.join_timeouts = []
+            self.terminate_called = False
+
+        def join(self, timeout):
+            self.join_timeouts.append(timeout)
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            self.terminate_called = True
+            self.alive = False
+
+    class ImageDrainState:
+        value = 0
+
+    manager = FakeManager()
+    observations = FakeObservations()
+    stop_event = FakeStopEvent()
+    process = StalledProcess()
+    handle = InferenceWorkerHandle(
+        context=None,
+        manager=manager,
+        process=process,
+        observations=observations,
+        results=None,
+        status=None,
+        stop_event=stop_event,
+        image_drain_state=ImageDrainState(),
+    )
+
+    status = handle.close()
+
+    assert status.timed_out is True
+    assert status.image_drain_complete is False
+    assert process.join_timeouts == [2.0, 1.0]
+    assert process.terminate_called is True
+    assert stop_event.set_called is True
+    assert observations.closed is True
+    assert manager.shutdown_called is True
 
 
 def test_worker_launch_inherits_cuda_libraries_before_spawn():
@@ -164,7 +311,10 @@ def test_worker_launch_inherits_cuda_libraries_before_spawn():
     finally:
         worker_module.mp.get_context = original_context
         worker_module.cuda_child_environment = original_environment
-    handle.close()
+    try:
+        assert handle._image_drain_state is None
+    finally:
+        handle.close()
     assert observed["ld_library_path_at_start"] == "/test/cublas:/test/cudnn"
     assert os.environ.get("LD_LIBRARY_PATH") == original_ld_library_path
 
@@ -191,6 +341,26 @@ def test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
         assert restored.observation.cam2.rgb[0, 0, 0] == 2
         assert restored.observation.observed_ns == 103
         assert mailbox.snapshot_after(sequence) is None
+    finally:
+        mailbox.close()
+
+
+def test_shared_observation_mailbox_preserves_request_id_in_snapshot():
+    context = worker_module.mp.get_context("spawn")
+    mailbox = SharedObservationMailbox.create(context)
+    try:
+        rgb = np.zeros((480, 640, 3), dtype=np.uint8)
+        request = InferenceRequest(
+            observation=Observation(
+                CameraFrame(rgb, 101), CameraFrame(rgb, 102),
+                np.arange(7, dtype=np.float32), observed_ns=103,
+            ),
+            requested_ns=104,
+            request_id=77,
+        )
+        assert mailbox.publish(request) is True
+        _sequence, restored = mailbox.snapshot_after(0)
+        assert restored.request_id == 77
     finally:
         mailbox.close()
 
@@ -283,6 +453,7 @@ def test_cuda_worker_end_to_end(models_dir):
         assert result is not None, "CUDA worker produced no result within 15 seconds"
         assert result.chunk.shape == (50, 7)
         assert np.all(np.isfinite(result.chunk))
+        assert result.image_enqueued is False
     finally:
         handle.close()
 
@@ -295,10 +466,17 @@ if __name__ == "__main__":
                         help="run the optional local CUDA worker integration test")
     args = parser.parse_args()
     test_replace_latest_discards_stale_request()
+    test_fixed_diffusion_noise_reuses_one_float32_sample_per_worker()
+    test_fresh_diffusion_noise_source_preserves_runtime_default_sampling()
+    test_inference_result_preserves_request_input_provenance()
+    test_worker_records_the_snapshot_images_with_its_request_id()
+    test_worker_skips_image_recording_without_a_runtime_package()
     test_worker_handle_surfaces_child_startup_failure()
     test_worker_handle_reports_live_startup_as_pending()
+    test_worker_handle_reports_incomplete_image_drain_after_shutdown_timeout()
     test_worker_launch_inherits_cuda_libraries_before_spawn()
     test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
+    test_shared_observation_mailbox_preserves_request_id_in_snapshot()
     test_shared_observation_mailbox_attaches_in_a_spawned_child()
     test_shared_observation_mailbox_drops_a_busy_publish_without_blocking()
     if args.models:

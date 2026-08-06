@@ -71,6 +71,90 @@ rg -n '"event": "(state|stop|inference_result)"|sensor_not_ready|inference_timeo
   "$latest/events.jsonl"
 ```
 
+同时检查 `dispatch` 审计和异步审计队列的丢弃计数。以下分析只使用 Python 标准库；它读取日志，
+不会连接硬件或改变运行结果：
+
+```bash
+rg -n '"event": "(state|stop|inference_result|dispatch)"|sensor_not_ready|inference_timeout|backend_rejected|controller_error' \
+  "$latest/events.jsonl"
+python - "$latest/events.jsonl" "$latest/summary.json" <<'PY'
+import json
+import math
+import sys
+
+events_path, summary_path = sys.argv[1:]
+with open(events_path, encoding="utf-8") as stream:
+    events = [json.loads(line) for line in stream if line.strip()]
+dispatches = [event for event in events if event.get("event") == "dispatch"]
+with open(summary_path, encoding="utf-8") as stream:
+    dropped_events = json.load(stream).get("dropped_events")
+
+print(f"dispatches={len(dispatches)} dropped_events={dropped_events}")
+times = [event["monotonic_ns"] for event in dispatches]
+intervals_ms = [(later - earlier) / 1_000_000 for earlier, later in zip(times, times[1:])]
+if intervals_ms:
+    print(
+        "cadence_ms "
+        f"count={len(intervals_ms)} min={min(intervals_ms):.3f} "
+        f"median={sorted(intervals_ms)[len(intervals_ms) // 2]:.3f} "
+        f"max={max(intervals_ms):.3f}"
+    )
+
+transitions = []
+previous_block = None
+previous_target = None
+target_deltas = []
+boundary_deltas = []
+previous_weight = {}
+weight_regressions = []
+for event in dispatches:
+    block = event.get("block_id")
+    if previous_block is not None and block != previous_block:
+        transitions.append((event.get("monotonic_ns"), previous_block, block))
+    outgoing = event.get("outgoing_block_id")
+    weight = event.get("blend_weight")
+    if outgoing is not None and isinstance(weight, (int, float)):
+        key = (outgoing, block)
+        if key in previous_weight and weight < previous_weight[key]:
+            weight_regressions.append((event.get("monotonic_ns"), key, previous_weight[key], weight))
+        previous_weight[key] = weight
+    target = event.get("blended_joint_target")
+    if isinstance(target, list) and len(target) == 6 and all(
+        isinstance(value, (int, float)) and math.isfinite(value) for value in target
+    ):
+        if previous_target is not None:
+            delta = [abs(current - prior) for current, prior in zip(target, previous_target)]
+            target_deltas.append(max(delta))
+            if previous_block is not None and block != previous_block:
+                boundary_deltas.append(max(delta))
+        previous_target = target
+    else:
+        previous_target = None
+    previous_block = block
+
+print(f"block_transitions={len(transitions)} sample={transitions[:10]}")
+print(f"blend_weight_regressions={weight_regressions[:10]}")
+print(
+    "adjacent_blended_target_max_abs_rad "
+    f"all={max(target_deltas, default=None)} "
+    f"at_block_transition={max(boundary_deltas, default=None)}"
+)
+PY
+```
+
+审计验收清单：
+
+1. 每个 `dispatch` 都必须包含 `action_time_ns`、`block_id`、`blend_weight`、
+   `outgoing_joint_target`、`incoming_joint_target`、`blended_joint_target`、
+   `filtered_joint_target` 和 `measured_q`。
+2. 在每个动作块过渡中，`blend_weight` 必须从 0 开始、单调上升，并在 200 ms 内达到 1；除非有
+   更新的动作块抢占该过渡。
+3. 比较每次 `block_id` 变化前后的相邻 `blended_joint_target`；不得出现直接替换造成的 2–11°
+   跳变。
+4. 确认没有 `sensor_not_ready`、`inference_timeout`、`backend_rejected` 或
+   `controller_error` 事件结束本次运行，且 `dispatch` 节奏保持在约 20 ms。
+5. 将任何 floor-veto/hold 区间视为独立的安全事件；不能把它当作正常动作块混合正确的证据。
+
 通过条件：最终原因为 `runtime_timeout`，且日志中没有 `sensor_not_ready`、
 `inference_timeout`、`backend_rejected` 或 `controller_error`。dry-run 的 dispatch 事件必须带有
 `"would_send": true`。
@@ -87,11 +171,98 @@ python -m smolvla_edge_deploy.edge.autonomy \
 
 该命令会在通过与 dry-run 相同的启动门控后创建 RTDE control interface，并以 50 Hz 执行。模型
 每次输出 50 个未来关节目标（1 秒视界）；当前 4060 的单块推理约 220–240 ms，调度器会跳过已
-过期的前 11–12 点，通常执行约 10 个及时点后用最新动作块替换旧计划。每个实际目标仍经速度、
-加速度、关节限位、TCP 地面高度和机器人健康检查。
+过期的前 11–12 点。调度器按观测时刻的全局时间轴在动作点间插值，并在每次有效块切换时仅对六个
+关节目标进行恰好 200 ms 的平滑融合；夹爪仍按离散策略值和既有确认语义处理。每个实际目标仍经
+速度、加速度、关节限位、TCP 地面高度和机器人健康检查。
 
 任何异常立刻按 `Ctrl+C`；若有碰撞风险或姿态异常，优先使用实体急停。执行结束后先保存并检查
 `autonomy_runs/run_*/events.jsonl`，再决定是否重复执行。
+
+## 4. 记录运行包（仅由操作员现场手动执行）
+
+仅当第 1、2、3 节均已通过，且操作员在现场确认场景、急停和示教器状态后，才可手动启动带记录的
+真机执行。以下命令会真实下发机械臂动作，不得由脚本、定时器或远程会话代为执行：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" \
+  --execute --confirm-fixed-task \
+  --record-runtime-package
+```
+
+运行包默认写入 `/media/kaly-guo/gello_data/smolvla_diagnostics`。双相机 JPEG 仅在一轮推理完成时
+保存，预计占用约 30–120 MB/min；操作员必须在启动前确认该路径可写且剩余空间充足。停止执行后，
+检查最新运行包的清单、汇总、推理数组和控制数组：
+
+```bash
+export latest=$(ls -dt /media/kaly-guo/gello_data/smolvla_diagnostics/run_* | head -1)
+find "$latest" -maxdepth 2 -type f | sort
+python - <<'PY'
+import json, numpy as np, os
+root = os.environ["latest"]
+print(json.load(open(root + "/summary.json")))
+print(np.load(root + "/inference.npz")["raw_action_chunk"].shape)
+print(np.load(root + "/control.npz")["filtered_joint_target"].shape)
+PY
+```
+
+### 4.1 录制后 TCP 轨迹分析（离线只读）
+
+下列工具完全离线、只读：它使用记录的 `measured_q` 在真实 RTDE `base_link` 坐标中重建
+`gripper_pinch`，不会连接或控制 RTDE、相机、夹爪或推理工作进程。报告刻意写入 `/tmp`，因为录制后
+数据盘可能会以只读方式挂载。
+
+```bash
+export RUN=$(ls -dt /media/kaly-guo/gello_data/smolvla_diagnostics/run_* | head -1)
+export REPORT="/tmp/$(basename "$RUN")_analysis_$(date +%s%N)"
+/home/kaly-guo/anaconda3/envs/smolvla_ur5e/bin/python \
+  -m smolvla_edge_deploy.edge.analyze_runtime_package \
+  --run "$RUN" --output "$REPORT"
+eog "$REPORT/tcp_trajectory.svg"
+eog "$REPORT/joint_tracking.svg"
+```
+
+## 5. 闭环往复诊断（仅由操作员手动短时执行）
+
+仅当第 1、2 节通过后，才可在**相同初始姿态**下逐条运行以下三个短时真机试验。每次开始前确认
+急停可触及；任一异常立即按 `Ctrl+C`，有碰撞风险时优先实体急停。下面的命令不会自动执行，也不应
+由脚本、定时器或远程会话代为启动；操作员只在现场确认后手动运行一条，并在停止、归位和审计完成前
+不得开始下一条。
+
+随机基线（保留默认每次随机扩散噪声）：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" --execute --confirm-fixed-task
+```
+
+固定噪声（只改变扩散噪声，使用 seed 0）：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" --execute --confirm-fixed-task \
+  --fixed-diffusion-noise-seed 0
+```
+
+伺服保持（只改变下发模式；夹爪被禁用）：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" --execute --confirm-fixed-task \
+  --diagnostic-servo-hold
+```
+
+每次停止后，筛选该次日志的 `inference_result`、`dispatch` 和 `servo_hold_dispatch`：
+
+```bash
+latest=$(ls -dt autonomy_runs/run_* | head -1)
+rg -n '"event": "(inference_result|dispatch|servo_hold_dispatch)"' \
+  "$latest/events.jsonl"
+```
+
+判读：随机基线与固定噪声之间若往复明显减弱，优先怀疑采样随机性；两者均往复而保持模式稳定，优先
+怀疑动作块调度/下发闭环；保持模式仍异常则停止执行并检查机器人、传感器和安全链路。保持模式只能出现
+`servo_hold_dispatch`，不得把它的结果当作正常 `dispatch` 动作执行的证据。
 
 ## 禁止事项
 

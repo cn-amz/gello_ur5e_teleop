@@ -17,6 +17,29 @@ from .environment import cuda_child_environment, temporary_environment
 
 
 _CHILD_LAUNCH_LOCK = threading.Lock()
+_WORKER_SHUTDOWN_TIMEOUT_S = 2.0
+_WORKER_TERMINATE_TIMEOUT_S = 1.0
+
+
+@dataclass(frozen=True)
+class InferenceWorkerShutdownStatus:
+    """Parent-visible result of the worker's finite shutdown window."""
+
+    timed_out: bool
+    image_drain_complete: bool | None
+
+
+class FixedDiffusionNoise:
+    """One optional reproducible diffusion sample for a worker lifetime."""
+
+    def __init__(self, seed, chunk, max_action_dim):
+        self.seed = seed
+        self._noise = None if seed is None else np.random.default_rng(seed).standard_normal(
+            (1, chunk, max_action_dim), dtype=np.float32
+        )
+
+    def for_inference(self):
+        return self._noise
 
 
 @dataclass(frozen=True)
@@ -32,6 +55,7 @@ class SharedObservationDescriptor:
     cam2_captured_ns: object
     observed_ns: object
     requested_ns: object
+    request_id: object
 
 
 class SharedObservationMailbox:
@@ -92,6 +116,7 @@ class SharedObservationMailbox:
                 cam2_captured_ns=context.Value("q", 0),
                 observed_ns=context.Value("q", 0),
                 requested_ns=context.Value("q", 0),
+                request_id=context.Value("q", 0),
             )
             return cls(*blocks, descriptor, owner=True)
         except BaseException:
@@ -140,6 +165,7 @@ class SharedObservationMailbox:
             self._descriptor.cam2_captured_ns.value = int(observation.cam2.captured_ns)
             self._descriptor.observed_ns.value = int(observation.observed_ns)
             self._descriptor.requested_ns.value = int(request.requested_ns)
+            self._descriptor.request_id.value = int(request.request_id)
             self._descriptor.sequence.value += 1
             return True
         finally:
@@ -158,6 +184,7 @@ class SharedObservationMailbox:
             cam2_captured_ns = int(self._descriptor.cam2_captured_ns.value)
             observed_ns = int(self._descriptor.observed_ns.value)
             requested_ns = int(self._descriptor.requested_ns.value)
+            request_id = int(self._descriptor.request_id.value)
         return newest, InferenceRequest(
             observation=Observation(
                 CameraFrame(cam1, cam1_captured_ns),
@@ -166,6 +193,7 @@ class SharedObservationMailbox:
                 observed_ns,
             ),
             requested_ns=requested_ns,
+            request_id=request_id,
         )
 
     def close(self):
@@ -225,16 +253,45 @@ def create_latest_mailboxes(context=None):
     )
 
 
-def _worker_main(observation_descriptor, results, status, stop_event, models_dir):
+def _record_inference_images(image_recorder, request):
+    if image_recorder is None:
+        return False
+    return image_recorder.offer(
+        request.request_id,
+        request.observation.cam1.rgb,
+        request.observation.cam2.rgb,
+    )
+
+
+def _worker_main(
+    observation_descriptor,
+    results,
+    status,
+    stop_event,
+    models_dir,
+    fixed_diffusion_noise_seed,
+    runtime_package_path,
+    image_drain_state,
+):
     observations = None
+    image_recorder = None
+    failure = None
     try:
         observations = SharedObservationMailbox.attach(observation_descriptor)
+        if runtime_package_path is not None:
+            from .runtime_package import InferenceImageRecorder
+
+            image_recorder = InferenceImageRecorder(Path(runtime_package_path))
+            image_recorder.start()
         from .runtime import SmolVLARuntime
 
         runtime = SmolVLARuntime(models_dir, provider="cuda", verbose=False)
         runtime.require_provider("CUDAExecutionProvider")
         if not runtime.self_test():
             raise RuntimeError("ONNX reference self-test failed")
+        noise_source = FixedDiffusionNoise(
+            fixed_diffusion_noise_seed, runtime.CHUNK, runtime.MAX_ACTION_DIM
+        )
         status.put(("ready", None))
         consumed_sequence = 0
         while not stop_event.is_set():
@@ -248,7 +305,9 @@ def _worker_main(observation_descriptor, results, status, stop_event, models_dir
                 request.observation.cam1.rgb,
                 request.observation.cam2.rgb,
                 request.observation.state,
+                noise=noise_source.for_inference(),
             )
+            image_enqueued = _record_inference_images(image_recorder, request)
             replace_latest(
                 results,
                 InferenceResult(
@@ -256,19 +315,49 @@ def _worker_main(observation_descriptor, results, status, stop_event, models_dir
                     observed_ns=request.observation.observed_ns,
                     started_ns=started_ns,
                     finished_ns=time.monotonic_ns(),
+                    requested_ns=request.requested_ns,
+                    cam1_captured_ns=request.observation.cam1.captured_ns,
+                    cam2_captured_ns=request.observation.cam2.captured_ns,
+                    input_state=request.observation.state.copy(),
+                    fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
+                    request_id=request.request_id,
+                    image_enqueued=image_enqueued,
                 ),
             )
     except BaseException:
-        status.put(("error", traceback.format_exc()))
+        failure = traceback.format_exc()
+        status.put(("error", failure))
     finally:
-        if observations is not None:
-            observations.close()
+        image_drain_complete = None
+        try:
+            if image_recorder is not None:
+                image_shutdown = image_recorder.close()
+                image_drain_complete = bool(image_shutdown.complete)
+        except BaseException:
+            image_drain_complete = False
+            if failure is None:
+                status.put(("error", traceback.format_exc()))
+        finally:
+            if image_drain_complete is not None and image_drain_state is not None:
+                image_drain_state.value = 1 if image_drain_complete else 0
+            if observations is not None:
+                observations.close()
 
 
 class InferenceWorkerHandle:
     """Parent-only lifecycle and mailbox interface for one CUDA child."""
 
-    def __init__(self, context, manager, process, observations, results, status, stop_event):
+    def __init__(
+        self,
+        context,
+        manager,
+        process,
+        observations,
+        results,
+        status,
+        stop_event,
+        image_drain_state=None,
+    ):
         self._context = context
         self._manager = manager
         self._process = process
@@ -276,6 +365,7 @@ class InferenceWorkerHandle:
         self._results = results
         self._status = status
         self._stop_event = stop_event
+        self._image_drain_state = image_drain_state
         self._ready = False
 
     def submit(self, request):
@@ -320,20 +410,39 @@ class InferenceWorkerHandle:
 
     def close(self):
         self._stop_event.set()
-        self._process.join(timeout=2.0)
+        self._process.join(timeout=_WORKER_SHUTDOWN_TIMEOUT_S)
+        timed_out = self._process.is_alive()
         if self._process.is_alive():
             self._process.terminate()
-            self._process.join(timeout=1.0)
+            self._process.join(timeout=_WORKER_TERMINATE_TIMEOUT_S)
+        image_drain_complete = None
+        if self._image_drain_state is not None:
+            state = int(self._image_drain_state.value)
+            if state >= 0:
+                image_drain_complete = state == 1
         self._observations.close()
         self._manager.shutdown()
+        return InferenceWorkerShutdownStatus(
+            timed_out=timed_out,
+            image_drain_complete=image_drain_complete,
+        )
 
 
-def start_inference_worker(models_dir: Path):
+def start_inference_worker(
+    models_dir: Path,
+    fixed_diffusion_noise_seed: int | None = None,
+    runtime_package_path: Path | None = None,
+):
     """Launch a latest-only CUDA worker without sharing controller objects."""
     context = mp.get_context("spawn")
     manager, results, status = create_latest_mailboxes(context)
     observations = SharedObservationMailbox.create(context)
     stop_event = context.Event()
+    image_drain_state = (
+        None
+        if runtime_package_path is None
+        else context.Value("i", 0)
+    )
     process = context.Process(
         target=_worker_main,
         args=(
@@ -342,6 +451,9 @@ def start_inference_worker(models_dir: Path):
             status,
             stop_event,
             str(Path(models_dir)),
+            fixed_diffusion_noise_seed,
+            None if runtime_package_path is None else str(Path(runtime_package_path)),
+            image_drain_state,
         ),
         daemon=True,
         name="smolvla-inference",
@@ -358,5 +470,12 @@ def start_inference_worker(models_dir: Path):
         manager.shutdown()
         raise
     return InferenceWorkerHandle(
-        context, manager, process, observations, results, status, stop_event
+        context,
+        manager,
+        process,
+        observations,
+        results,
+        status,
+        stop_event,
+        image_drain_state,
     )

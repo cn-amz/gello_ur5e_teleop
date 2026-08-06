@@ -22,6 +22,7 @@ from .autonomy_types import CameraFrame
 from .controller import AutonomyController, RunMode
 from .inference_worker import start_inference_worker
 from .latest import LatestCameraPair
+from .runtime_package import RuntimePackageRecorder
 
 
 CAMERA_WIDTH = 640
@@ -29,6 +30,9 @@ CAMERA_HEIGHT = 480
 CAMERA_FPS = 30
 CAMERA_MAX_AGE_NS = 100_000_000
 CAMERA_MAX_SKEW_NS = 50_000_000
+DEFAULT_RUNTIME_PACKAGE_ROOT = Path(
+    "/media/kaly-guo/gello_data/smolvla_diagnostics"
+)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SCENE_XML = _PROJECT_ROOT / "scenes" / "scene_ur5e_gripper.xml"
@@ -115,6 +119,14 @@ def build_parser():
                         help="stable V4L2 path for cam2 (the fixed external RGB camera)")
     parser.add_argument("--log-dir", type=Path, default=Path("autonomy_runs"),
                         help="directory where per-run JSONL audit logs are written")
+    parser.add_argument("--fixed-diffusion-noise-seed", type=int, default=None)
+    parser.add_argument("--diagnostic-servo-hold", action="store_true")
+    parser.add_argument("--record-runtime-package", action="store_true")
+    parser.add_argument(
+        "--runtime-package-root",
+        type=Path,
+        default=DEFAULT_RUNTIME_PACKAGE_ROOT,
+    )
     return parser
 
 
@@ -164,27 +176,54 @@ def build_controller(
     use_gripper: bool,
     log_dir: Path,
     stop_requested: Callable[[], bool],
+    fixed_diffusion_noise_seed: int | None = None,
+    diagnostic_servo_hold: bool = False,
+    record_runtime_package: bool = False,
+    runtime_package_root: Path = DEFAULT_RUNTIME_PACKAGE_ROOT,
 ):
     """Construct camera, RTDE-safety, and CUDA-worker dependencies safely."""
-    from data_collection import D435iStream, ExternalCameraStream
-    from teleop.real.backends import RealBackend
-
-    frames = LatestCameraPair(
-        max_age_ns=CAMERA_MAX_AGE_NS,
-        max_skew_ns=CAMERA_MAX_SKEW_NS,
-        frame_shape=(CAMERA_HEIGHT, CAMERA_WIDTH, 3),
-    )
-    backend = RealBackend(
-        ip=robot_ip,
-        dry_run=(mode is RunMode.DRY_RUN),
-        use_gripper=use_gripper,
-        fk_check=build_tcp_height_checker(),
-    )
-    state_reader = RobotStateReader(backend)
-    worker = start_inference_worker(models_dir)
+    runtime_package = None
+    runtime_package_path = None
+    backend = None
+    worker = None
     wrist_stream = None
     external_stream = None
     try:
+        if record_runtime_package:
+            runtime_package = RuntimePackageRecorder(
+                runtime_package_root,
+                manifest={
+                    "schema_version": 1,
+                    "mode": mode.value,
+                    "diagnostic_servo_hold": bool(diagnostic_servo_hold),
+                    "fixed_diffusion_noise_seed": fixed_diffusion_noise_seed,
+                    "models_dir_name": models_dir.name,
+                    "control_dt_ns": 20_000_000,
+                    "jpeg_quality": 80,
+                },
+            )
+            runtime_package_path = runtime_package.start()
+
+        from data_collection import D435iStream, ExternalCameraStream
+        from teleop.real.backends import RealBackend
+
+        frames = LatestCameraPair(
+            max_age_ns=CAMERA_MAX_AGE_NS,
+            max_skew_ns=CAMERA_MAX_SKEW_NS,
+            frame_shape=(CAMERA_HEIGHT, CAMERA_WIDTH, 3),
+        )
+        backend = RealBackend(
+            ip=robot_ip,
+            dry_run=(mode is RunMode.DRY_RUN),
+            use_gripper=use_gripper,
+            fk_check=build_tcp_height_checker(),
+        )
+        state_reader = RobotStateReader(backend)
+        worker = start_inference_worker(
+            models_dir,
+            fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
+            runtime_package_path=runtime_package_path,
+        )
         # cam1 is the wrist D435i; cam2 is the fixed external RGB camera.
         wrist_stream = D435iStream(
             _frame_callback(frames.update_cam1),
@@ -211,15 +250,28 @@ def build_controller(
             mode=mode,
             audit_root=log_dir,
             stop_requested=stop_requested,
+            diagnostic_servo_hold=diagnostic_servo_hold,
+            runtime_package=runtime_package,
         )
         return AutonomySession(controller, wrist_stream, external_stream)
     except BaseException:
-        if external_stream is not None:
-            external_stream.stop()
-        if wrist_stream is not None:
-            wrist_stream.stop()
-        worker.close()
-        backend.close()
+        for resource, method_name in (
+            (external_stream, "stop"),
+            (wrist_stream, "stop"),
+            (worker, "close"),
+            (backend, "close"),
+        ):
+            if resource is None:
+                continue
+            try:
+                getattr(resource, method_name)()
+            except BaseException:
+                pass
+        if runtime_package is not None:
+            try:
+                runtime_package.close("startup_failed")
+            except BaseException:
+                pass
         raise
 
 
@@ -256,10 +308,19 @@ def main(argv: Sequence[str] | None = None):
                 robot_ip=args.robot_ip,
                 external_camera=args.external_camera,
                 mode=mode,
-                use_gripper=(mode is RunMode.EXECUTING),
+                use_gripper=(
+                    mode is RunMode.EXECUTING and not args.diagnostic_servo_hold
+                ),
                 log_dir=args.log_dir,
                 stop_requested=operator_stop.is_set,
+                fixed_diffusion_noise_seed=args.fixed_diffusion_noise_seed,
+                diagnostic_servo_hold=args.diagnostic_servo_hold,
+                record_runtime_package=args.record_runtime_package,
+                runtime_package_root=args.runtime_package_root,
             )
+            runtime_package = getattr(session.controller, "runtime_package", None)
+            if args.record_runtime_package and runtime_package is not None:
+                print(f"[Autonomy] runtime package: {runtime_package.path}")
             print(
                 f"[Autonomy] mode={mode.value}; cam1=wrist D435i, "
                 "cam2=fixed external RGB; Ctrl+C stops immediately."

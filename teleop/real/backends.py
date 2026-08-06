@@ -58,6 +58,9 @@ class BackendStepResult:
     gripper_applied: bool = False
     gripper_permission: str = "normal"
     gripper_applied_ctrl: float | None = None
+    filtered_joint_target: np.ndarray | None = None
+    filter_clamped: tuple[str, ...] = ()
+    filter_reason: str = ""
 
     def __iter__(self):
         yield self.ok
@@ -264,6 +267,29 @@ class RealBackend(TeleopBackend):
     def get_current_joints(self):
         return self.robot.get_joint_positions()
 
+    @property
+    def last_safe_joint_target(self):
+        """Latest finite SafetyFilter target, copied for read-only auditing."""
+        target = self.filter.prev_target
+        if target is None:
+            return None
+        try:
+            target = np.asarray(target, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        if target.shape != (6,) or not np.all(np.isfinite(target)):
+            return None
+        return target.copy()
+
+    def get_current_joint_velocities(self):
+        """Return optional RTDE velocities in simulation joint convention."""
+        if self.robot is None:
+            return None
+        get_velocities = getattr(self.robot, "get_joint_velocities", None)
+        if not callable(get_velocities):
+            return None
+        return get_velocities()
+
     def start_loop(self):
         # Arms the RTDE watchdog. Separate from connect() on purpose: the
         # watchdog kills the control script when starved, so its clock must
@@ -342,6 +368,11 @@ class RealBackend(TeleopBackend):
             gripper_applied=gripper_applied_ctrl is not None,
             gripper_permission=gripper_permission,
             gripper_applied_ctrl=gripper_applied_ctrl,
+            filtered_joint_target=(
+                result.target.copy() if result.target is not None else None
+            ),
+            filter_clamped=tuple(result.clamped),
+            filter_reason=result.reason,
         )
 
     def hold(self, q, gripper_ctrl=None):
@@ -455,6 +486,10 @@ class MirrorBackend(TeleopBackend):
     def filter(self):
         return self.real.filter
 
+    @property
+    def last_safe_joint_target(self):
+        return self.real.last_safe_joint_target
+
     def attach_viewer(self, viewer):
         self.sim.attach_viewer(viewer)
 
@@ -466,6 +501,9 @@ class MirrorBackend(TeleopBackend):
     def get_current_joints(self):
         """The robot is authoritative — the simulation only follows it."""
         return self.real.get_current_joints()
+
+    def get_current_joint_velocities(self):
+        return self.real.get_current_joint_velocities()
 
     def start_loop(self):
         self.real.start_loop()
@@ -488,7 +526,10 @@ class MirrorBackend(TeleopBackend):
         self.sim.step(sent, gripper_applied_ctrl if gripper_applied else None)
         return BackendStepResult(
             ok, msg, gripper_applied, outcome.gripper_permission,
-            gripper_applied_ctrl)
+            gripper_applied_ctrl,
+            getattr(outcome, "filtered_joint_target", None),
+            getattr(outcome, "filter_clamped", ()),
+            getattr(outcome, "filter_reason", ""))
 
     def hold(self, q, gripper_ctrl=None):
         ok = self.real.hold(q, gripper_ctrl)

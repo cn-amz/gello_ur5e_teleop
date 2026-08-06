@@ -51,6 +51,8 @@ def test_cli_defaults_to_dry_run_and_disables_gripper(tmp_path):
     assert observed["models_dir"] == Path("models")
     assert observed["mode"] is RunMode.DRY_RUN
     assert observed["use_gripper"] is False
+    assert observed["record_runtime_package"] is False
+    assert observed["runtime_package_root"] == autonomy.DEFAULT_RUNTIME_PACKAGE_ROOT
     assert session.controller.ran is True
     assert session.closed is True
 
@@ -86,6 +88,62 @@ def test_execute_enables_gripper_only_after_confirmation(tmp_path):
     assert observed["use_gripper"] is True
 
 
+def test_cli_forwards_fixed_noise_and_servo_hold_without_enabling_gripper(tmp_path):
+    observed, session = {}, FakeSession()
+    original = autonomy.build_controller
+    autonomy.build_controller = lambda **kwargs: (observed.update(kwargs) or session)
+    try:
+        assert autonomy.main([
+            "--models", "models", "--log-dir", str(tmp_path), "--execute",
+            "--confirm-fixed-task", "--fixed-diffusion-noise-seed", "17",
+            "--diagnostic-servo-hold",
+        ]) == 0
+    finally:
+        autonomy.build_controller = original
+    assert observed["fixed_diffusion_noise_seed"] == 17
+    assert observed["diagnostic_servo_hold"] is True
+    assert observed["use_gripper"] is False
+
+
+def test_cli_forwards_runtime_package_options(tmp_path):
+    observed, session = {}, FakeSession()
+    original = autonomy.build_controller
+    autonomy.build_controller = lambda **kwargs: (observed.update(kwargs) or session)
+    try:
+        assert autonomy.main([
+            "--models", "models", "--record-runtime-package",
+            "--runtime-package-root", str(tmp_path / "packages"),
+        ]) == 0
+    finally:
+        autonomy.build_controller = original
+    assert observed["record_runtime_package"] is True
+    assert observed["runtime_package_root"] == tmp_path / "packages"
+
+
+def test_runtime_package_root_failure_happens_before_worker_start(tmp_path):
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory")
+    original = autonomy.start_inference_worker
+    autonomy.start_inference_worker = (
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("worker started"))
+    )
+    try:
+        try:
+            autonomy.build_controller(
+                models_dir=Path("models"), robot_ip="127.0.0.1",
+                external_camera="/dev/null", mode=RunMode.DRY_RUN,
+                use_gripper=False, log_dir=tmp_path / "audit",
+                stop_requested=lambda: False, record_runtime_package=True,
+                runtime_package_root=blocked,
+            )
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("blocked package root must fail")
+    finally:
+        autonomy.start_inference_worker = original
+
+
 def test_robot_state_reader_tracks_last_commanded_gripper():
     class Backend:
         def get_current_joints(self):
@@ -105,5 +163,8 @@ if __name__ == "__main__":
         test_cli_defaults_to_dry_run_and_disables_gripper(path)
         test_execute_requires_fixed_task_confirmation()
         test_execute_enables_gripper_only_after_confirmation(path)
+        test_cli_forwards_fixed_noise_and_servo_hold_without_enabling_gripper(path)
+        test_cli_forwards_runtime_package_options(path)
+        test_runtime_package_root_failure_happens_before_worker_start(path)
     test_robot_state_reader_tracks_last_commanded_gripper()
     print("PASS autonomous CLI")

@@ -40,6 +40,7 @@ class InferenceRequest:
 
     observation: Observation
     requested_ns: int
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -50,3 +51,10 @@ class InferenceResult:
     observed_ns: int
     started_ns: int
     finished_ns: int
+    requested_ns: int | None = None
+    cam1_captured_ns: int | None = None
+    cam2_captured_ns: int | None = None
+    input_state: np.ndarray | None = None
+    fixed_diffusion_noise_seed: int | None = None
+    request_id: int = 0
+    image_enqueued: bool = False

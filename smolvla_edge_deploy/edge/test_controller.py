@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+import threading
 
 import numpy as np
 
@@ -16,8 +17,13 @@ from smolvla_edge_deploy.edge.autonomy_types import (
     Observation,
     SensorNotReady,
 )
+import smolvla_edge_deploy.edge.controller as controller_module
 from smolvla_edge_deploy.edge.controller import AutonomyController, RunMode
 from smolvla_edge_deploy.edge.autonomy import RobotStateReader
+from smolvla_edge_deploy.edge.runtime_package import (
+    InferenceImageRecorder,
+    RuntimePackageRecorder,
+)
 from teleop.real.backends import BackendStepResult, RealBackend
 
 
@@ -44,7 +50,8 @@ class ManualClock:
 
 
 class FakeBackend:
-    def __init__(self, step_ok=True, step_message="ok", gripper_applied=True):
+    def __init__(self, step_ok=True, step_message="ok", gripper_applied=True,
+                 step_result=None):
         self.steps = []
         self.holds = []
         self.connect_calls = 0
@@ -54,6 +61,7 @@ class FakeBackend:
         self.step_ok = step_ok
         self.step_message = step_message
         self.gripper_applied = gripper_applied
+        self.step_result = step_result
 
     def connect(self):
         self.connect_calls += 1
@@ -70,6 +78,8 @@ class FakeBackend:
 
     def step(self, joints, gripper_ctrl):
         self.steps.append(("would_send", np.asarray(joints).copy(), gripper_ctrl))
+        if self.step_result is not None:
+            return self.step_result
         return BackendStepResult(
             self.step_ok, self.step_message, self.gripper_applied
         )
@@ -145,6 +155,20 @@ class FakeWorker:
         self.closed = True
 
 
+class SequenceWorker(FakeWorker):
+    def __init__(self, results, release_on_take_calls):
+        super().__init__()
+        self.results = list(results)
+        self.release_on_take_calls = set(release_on_take_calls)
+        self.take_calls = 0
+
+    def take_result(self):
+        self.take_calls += 1
+        if self.take_calls in self.release_on_take_calls:
+            return self.results.pop(0)
+        return None
+
+
 class PendingThenReadyWorker(FakeWorker):
     """Model the CUDA child remaining alive while ONNX sessions initialize."""
 
@@ -190,6 +214,37 @@ class MemoryAudit:
         self.events.append(dict(event))
 
 
+class ThrowingRuntimePackage:
+    def __init__(self, *, fail_inference=False, fail_event=False,
+                 fail_close=False, order=None):
+        self.fail_inference = fail_inference
+        self.fail_event = fail_event
+        self.fail_close = fail_close
+        self.order = order
+        self.inference_calls = []
+        self.events = []
+        self.close_reasons = []
+
+    def record_inference(self, result, *, dispatch_ns, image_enqueued):
+        self.inference_calls.append((result, dispatch_ns, image_enqueued))
+        if self.fail_inference:
+            raise RuntimeError("record inference failed")
+
+    def record_event(self, event):
+        self.events.append(dict(event))
+        if self.order is not None and event.get("state") == "stopped":
+            self.order.append("stopped_event")
+        if self.fail_event:
+            raise RuntimeError("record event failed")
+
+    def close(self, reason):
+        self.close_reasons.append(reason)
+        if self.order is not None:
+            self.order.append("package_close")
+        if self.fail_close:
+            raise RuntimeError("package close failed")
+
+
 def valid_result():
     return InferenceResult(
         chunk=np.zeros((50, 7), dtype=np.float32),
@@ -199,12 +254,12 @@ def valid_result():
     )
 
 
-def result_with_chunk(chunk):
+def result_with_chunk(chunk, *, observed_ns=0, finished_ns=1):
     return InferenceResult(
         chunk=np.asarray(chunk, dtype=np.float32),
-        observed_ns=0,
+        observed_ns=observed_ns,
         started_ns=1,
-        finished_ns=1,
+        finished_ns=finished_ns,
     )
 
 
@@ -231,6 +286,877 @@ def test_dry_run_records_would_send_without_gripper_write(tmp_path):
     dispatch = next(event for event in read_events(tmp_path) if event["event"] == "dispatch")
     assert dispatch["would_send"] is True
     assert dispatch["joint_target"] == [0.0] * 6
+
+
+def test_controller_mirrors_prediction_and_dispatch_to_runtime_package(tmp_path):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    result = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+        requested_ns=0,
+        cam1_captured_ns=0,
+        cam2_captured_ns=0,
+        input_state=np.arange(7, dtype=np.float32),
+        request_id=9,
+        image_enqueued=True,
+    )
+    controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=FakeWorker(result),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=1) == "tick_limit"
+
+    inference = np.load(package.path / "inference.npz")
+    control = np.load(package.path / "control.npz")
+    assert inference["request_id"].tolist() == [9]
+    assert inference["image_enqueued"].tolist() == [True]
+    assert np.array_equal(inference["raw_action_chunk"][0], result.chunk)
+    assert control["event_type"].tolist() == ["dispatch"]
+
+
+def test_controller_assigns_distinct_request_ids_to_inference_rows_and_images(
+    tmp_path,
+):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package_path = package.start()
+    images = InferenceImageRecorder(package_path, max_pairs=2)
+    images.start()
+
+    class RecordingEchoWorker(FakeWorker):
+        def __init__(self):
+            super().__init__()
+
+        def submit(self, request):
+            self.requests.append(request)
+            marker = int(request.request_id) * 20
+            image_enqueued = images.offer(
+                request.request_id,
+                np.full((4, 4, 3), marker, dtype=np.uint8),
+                np.full((4, 4, 3), marker + 1, dtype=np.uint8),
+            )
+            self.result = InferenceResult(
+                chunk=np.zeros((50, 7), dtype=np.float32),
+                observed_ns=request.observation.observed_ns,
+                started_ns=request.requested_ns,
+                finished_ns=request.requested_ns,
+                requested_ns=request.requested_ns,
+                cam1_captured_ns=request.observation.cam1.captured_ns,
+                cam2_captured_ns=request.observation.cam2.captured_ns,
+                input_state=request.observation.state.copy(),
+                request_id=request.request_id,
+                image_enqueued=image_enqueued,
+            )
+            return True
+
+        def close(self):
+            super().close()
+            images.close()
+
+    worker = RecordingEchoWorker()
+    controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.arange(7, dtype=np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=2) == "tick_limit"
+
+    request_ids = [request.request_id for request in worker.requests]
+    assert request_ids == [1, 2]
+    with np.load(package_path / "inference.npz") as inference:
+        assert inference["request_id"].tolist() == [1, 2]
+        assert inference["cam1_image_path"].tolist() == [
+            "frames/cam1/1.jpg",
+            "frames/cam1/2.jpg",
+        ]
+        assert inference["cam2_image_path"].tolist() == [
+            "frames/cam2/1.jpg",
+            "frames/cam2/2.jpg",
+        ]
+    inference_events = [
+        event for event in read_events(tmp_path / "audit")
+        if event["event"] == "inference_result"
+    ]
+    assert [event["request_id"] for event in inference_events] == [1, 2]
+    for camera in ("cam1", "cam2"):
+        assert sorted(path.name for path in (package_path / "frames" / camera).glob("*.jpg")) == [
+            "1.jpg",
+            "2.jpg",
+        ]
+
+
+def test_controller_records_each_diagnostic_servo_hold_without_gripper(tmp_path):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    result = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+        requested_ns=0,
+        cam1_captured_ns=0,
+        cam2_captured_ns=0,
+        input_state=np.arange(7, dtype=np.float32),
+        request_id=10,
+        image_enqueued=True,
+    )
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(result),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        diagnostic_servo_hold=True,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=3) == "tick_limit"
+
+    inference = np.load(package.path / "inference.npz")
+    control = np.load(package.path / "control.npz")
+    assert inference["request_id"].tolist() == [10]
+    assert control["event_type"].tolist() == ["servo_hold_dispatch"] * 3
+    assert np.isnan(control["gripper_ctrl"]).all()
+    assert np.isnan(control["raw_action"][:, 6]).all()
+    assert all(step[2] is None for step in backend.steps)
+
+
+def test_controller_records_watchdog_hold_to_runtime_package(tmp_path):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    backend = FakeBackend()
+    measured_state = np.arange(7, dtype=np.float32) + 0.5
+    measured_dq = np.arange(6, dtype=np.float64) + 10.0
+    backend.get_current_joint_velocities = lambda: measured_dq.copy()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: measured_state.copy(),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=1) == "tick_limit"
+
+    control = np.load(package.path / "control.npz")
+    assert control["event_type"].tolist() == ["hold"]
+    assert np.isnan(control["gripper_ctrl"]).all()
+    assert np.array_equal(control["measured_q"][0], measured_state[:6])
+    assert np.array_equal(control["measured_dq"][0], measured_dq)
+    assert np.isnan(control["raw_action"]).all()
+    assert np.isnan(control["joint_target"]).all()
+    assert np.isnan(control["blended_joint_target"]).all()
+    assert np.isnan(control["filtered_joint_target"]).all()
+    assert backend.steps == []
+    assert len(backend.holds) == 1
+
+
+def test_controller_records_stale_prediction_before_latency_stop(tmp_path):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    result = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+        request_id=91,
+        image_enqueued=False,
+    )
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(result),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _seconds: None,
+        max_sensor_to_result_ns=1,
+    )
+
+    assert controller.run(max_ticks=1) == "inference_timeout"
+
+    inference = np.load(package.path / "inference.npz")
+    control = np.load(package.path / "control.npz")
+    assert inference["request_id"].tolist() == [91]
+    assert inference["image_enqueued"].tolist() == [False]
+    assert control["event_type"].tolist() == []
+    assert backend.steps == []
+
+
+def test_controller_audits_result_ignored_by_scheduler_publication(tmp_path):
+    first = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=2,
+        request_id=31,
+    )
+    duplicate = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=3,
+        finished_ns=4,
+        request_id=32,
+    )
+    audit_root = tmp_path / "audit"
+    controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=SequenceWorker([first, duplicate], release_on_take_calls={1, 2}),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=audit_root,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=2) == "tick_limit"
+
+    results = [
+        event for event in read_events(audit_root)
+        if event["event"] == "inference_result"
+    ]
+    assert [event["request_id"] for event in results] == [31, 32]
+    assert "block_id" in results[0]
+    assert "block_id" not in results[1]
+
+
+def test_controller_closes_worker_then_package_before_backend(tmp_path):
+    order = []
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+
+    worker = OrderedWorker()
+
+    class OrderedPackage(RuntimePackageRecorder):
+        def record_event(self, event):
+            super().record_event(event)
+            if event.get("state") == "stopped":
+                order.append("stopped_event")
+
+        def close(self, reason):
+            assert worker.closed is True
+            order.append("package_close")
+            super().close(reason)
+
+    class OrderedBackend(FakeBackend):
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    package = OrderedPackage(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    controller = AutonomyController(
+        backend=OrderedBackend(),
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=1) == "tick_limit"
+    assert order == [
+        "worker_close", "stopped_event", "package_close", "backend_close"
+    ]
+
+
+def test_stalled_runtime_writer_timeout_allows_controller_cleanup(tmp_path):
+    order = []
+    audit_events = []
+    release = threading.Event()
+    writer_entered = threading.Event()
+
+    class OrderedAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            audit_events.append(dict(event))
+            if event.get("state") == "stopped":
+                order.append("stopped_event")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedBackend(FakeBackend):
+        def disengage(self):
+            super().disengage()
+            order.append("disengage")
+
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    class ImageDrainIncomplete:
+        image_drain_complete = False
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+            return ImageDrainIncomplete()
+
+    class OrderedRecorder(RuntimePackageRecorder):
+        def close(self, reason):
+            order.append("package_close_start")
+            status = super().close(reason)
+            order.append("package_close_return")
+            return status
+
+    recorder = OrderedRecorder(
+        tmp_path / "packages",
+        manifest={"schema_version": 1},
+        shutdown_timeout_s=0.05,
+    )
+    package_path = recorder.start()
+    original_write_npz = recorder._write_npz
+
+    def stalled_write_npz(filename, arrays):
+        writer_entered.set()
+        release.wait(timeout=2.0)
+        original_write_npz(filename, arrays)
+
+    recorder._write_npz = stalled_write_npz
+    backend = OrderedBackend()
+    worker = OrderedWorker()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, dtype=np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=recorder,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+    outcome = {}
+    finished = threading.Event()
+
+    def run_controller():
+        outcome["reason"] = controller.run(max_ticks=1)
+        finished.set()
+
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = OrderedAudit
+    run_thread = threading.Thread(target=run_controller, daemon=True)
+    try:
+        run_thread.start()
+        assert writer_entered.wait(timeout=1.0)
+        completed_before_release = finished.wait(timeout=0.5)
+        assert completed_before_release is True
+        assert recorder.shutdown_status.timed_out is True
+        assert recorder.shutdown_status.incomplete is True
+        shutdown_event = next(
+            event for event in audit_events
+            if event.get("event") == "runtime_package_shutdown"
+        )
+        assert shutdown_event["timed_out"] is True
+        assert shutdown_event["incomplete"] is True
+    finally:
+        release.set()
+        run_thread.join(timeout=1.0)
+        if recorder._thread is not None:
+            recorder._thread.join(timeout=1.0)
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert outcome["reason"] == "tick_limit"
+    assert backend.disengaged is True
+    assert backend.closed is True
+    assert recorder.shutdown_status.timed_out is True
+    assert recorder.shutdown_status.incomplete is True
+    assert order == [
+        "disengage",
+        "worker_close",
+        "stopped_event",
+        "package_close_start",
+        "package_close_return",
+        "backend_close",
+        "audit_close",
+    ]
+    summary = json.loads((package_path / "summary.json").read_text())
+    assert summary["worker_image_drain_status"] == "incomplete"
+
+
+def test_worker_close_failure_cannot_skip_remaining_cleanup(tmp_path):
+    order = []
+
+    class OrderedAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            if event.get("state") == "stopped":
+                order.append("stopped_event")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedBackend(FakeBackend):
+        def disengage(self):
+            super().disengage()
+            order.append("disengage")
+
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    class ThrowingWorker(FakeWorker):
+        def close(self):
+            self.closed = True
+            order.append("worker_close")
+            raise RuntimeError("worker cleanup failed")
+
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package_path = package.start()
+    backend = OrderedBackend()
+    worker = ThrowingWorker()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, dtype=np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = OrderedAudit
+    try:
+        reason = controller.run(max_ticks=1)
+    finally:
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert reason == "tick_limit"
+    assert backend.disengaged is True
+    assert backend.closed is True
+    assert order == [
+        "disengage",
+        "worker_close",
+        "stopped_event",
+        "backend_close",
+        "audit_close",
+    ]
+    summary = json.loads((package_path / "summary.json").read_text())
+    assert summary["worker_image_drain_status"] == "incomplete"
+
+
+def test_default_controller_closes_backend_before_failing_final_audit(tmp_path):
+    order = []
+
+    class FailingFinalAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            if event.get("state") == "stopped":
+                order.append("stopped_audit")
+                raise RuntimeError("final audit failed")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+
+    class OrderedBackend(FakeBackend):
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = FailingFinalAudit
+    try:
+        controller = AutonomyController(
+            backend=OrderedBackend(),
+            frames=ReadyFrames(),
+            worker=OrderedWorker(),
+            state_reader=lambda: np.zeros(7, np.float32),
+            mode=RunMode.DRY_RUN,
+            audit_root=tmp_path,
+            monotonic_ns=ManualClock(),
+            sleep=lambda _seconds: None,
+        )
+        raised = None
+        try:
+            controller.run(max_ticks=1)
+        except RuntimeError as exc:
+            raised = str(exc)
+    finally:
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert raised == "final audit failed"
+    assert order == [
+        "worker_close", "backend_close", "stopped_audit", "audit_close"
+    ], order
+
+
+def test_record_inference_failure_preserves_stale_stop_reason_and_cleanup(tmp_path):
+    recorder = ThrowingRuntimePackage(fail_inference=True)
+    backend = FakeBackend()
+    worker = FakeWorker(InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+        request_id=92,
+    ))
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+        runtime_package=recorder,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _seconds: None,
+        max_sensor_to_result_ns=1,
+    )
+
+    assert controller.run(max_ticks=1) == "inference_timeout"
+    assert len(recorder.inference_calls) == 1
+    assert recorder.close_reasons == ["inference_timeout"]
+    assert worker.closed is True
+    assert backend.closed is True
+
+
+def test_record_event_failure_is_ignored_after_primary_audit_write(tmp_path):
+    recorder = ThrowingRuntimePackage(fail_event=True)
+    backend = FakeBackend()
+    worker = FakeWorker()
+    audit_root = tmp_path / "audit"
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=audit_root,
+        runtime_package=recorder,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=1) == "tick_limit"
+
+    events = read_events(audit_root)
+    assert events[-1]["state"] == "stopped"
+    assert recorder.events[-1]["state"] == "stopped"
+    assert recorder.close_reasons == ["tick_limit"]
+    assert worker.closed is True
+    assert backend.closed is True
+
+
+def test_package_close_failure_cannot_skip_backend_or_audit_cleanup(tmp_path):
+    order = []
+
+    class OrderedAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            if event.get("state") == "stopped":
+                order.append("stopped_audit")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+
+    class OrderedBackend(FakeBackend):
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    recorder = ThrowingRuntimePackage(fail_close=True, order=order)
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = OrderedAudit
+    try:
+        backend = OrderedBackend()
+        worker = OrderedWorker()
+        controller = AutonomyController(
+            backend=backend,
+            frames=ReadyFrames(),
+            worker=worker,
+            state_reader=lambda: np.zeros(7, np.float32),
+            mode=RunMode.DRY_RUN,
+            audit_root=tmp_path,
+            runtime_package=recorder,
+            monotonic_ns=ManualClock(),
+            sleep=lambda _seconds: None,
+        )
+        reason = controller.run(max_ticks=1)
+    finally:
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert reason == "tick_limit"
+    assert recorder.close_reasons == ["tick_limit"]
+    assert order == [
+        "worker_close", "stopped_audit", "stopped_event", "package_close",
+        "backend_close", "audit_close",
+    ], order
+    assert worker.closed is True
+    assert backend.closed is True
+
+
+def test_package_controller_cleans_up_after_failing_final_audit(tmp_path):
+    order = []
+
+    class FailingFinalAudit:
+        def __init__(self, _root):
+            pass
+
+        def start(self):
+            return None
+
+        def write(self, event):
+            if event.get("state") == "stopped":
+                order.append("stopped_audit")
+                raise RuntimeError("final audit failed")
+
+        def close(self):
+            order.append("audit_close")
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+
+    class OrderedBackend(FakeBackend):
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    recorder = ThrowingRuntimePackage(order=order)
+    original_audit_writer = controller_module.JsonlAuditWriter
+    controller_module.JsonlAuditWriter = FailingFinalAudit
+    try:
+        backend = OrderedBackend()
+        worker = OrderedWorker()
+        controller = AutonomyController(
+            backend=backend,
+            frames=ReadyFrames(),
+            worker=worker,
+            state_reader=lambda: np.zeros(7, np.float32),
+            mode=RunMode.DRY_RUN,
+            audit_root=tmp_path,
+            runtime_package=recorder,
+            monotonic_ns=ManualClock(),
+            sleep=lambda _seconds: None,
+        )
+        raised = None
+        try:
+            controller.run(max_ticks=1)
+        except RuntimeError as exc:
+            raised = str(exc)
+    finally:
+        controller_module.JsonlAuditWriter = original_audit_writer
+
+    assert raised == "final audit failed"
+    assert recorder.close_reasons == ["tick_limit"]
+    assert order == [
+        "worker_close", "stopped_audit", "package_close", "backend_close",
+        "audit_close",
+    ], order
+    assert worker.closed is True
+    assert backend.closed is True
+
+
+def test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(tmp_path):
+    """The diagnostic must exercise servoJ through the safety backend only."""
+    backend = FakeBackend()
+    safe_target = np.array([0.31, -0.42, 0.53, -0.64, 0.75, -0.86])
+    backend.last_safe_joint_target = safe_target
+    measured_state = np.array([0.11, -0.12, 0.13, -0.14, 0.15, -0.16, 0.7])
+    clock = ManualClock()
+    audit_root = tmp_path / "diagnostic_servo_hold"
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: measured_state,
+        mode=RunMode.EXECUTING,
+        audit_root=audit_root,
+        diagnostic_servo_hold=True,
+        monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+    )
+    assert controller.run(max_ticks=3) == "tick_limit"
+    assert len(backend.steps) == 3
+    assert all(
+        np.array_equal(step[1], safe_target) and step[2] is None
+        for step in backend.steps
+    )
+    assert backend.holds == []
+    events = read_events(audit_root)
+    assert [event["event"] for event in events].count("servo_hold_dispatch") == 3
+    dispatches = [
+        event for event in events if event["event"] == "servo_hold_dispatch"
+    ]
+    assert all(
+        event["gripper_ctrl"] is None
+        and event["gripper_applied"] is False
+        and event["gripper_permission"] is None
+        and event["gripper_applied_ctrl"] is None
+        for event in dispatches
+    )
+    assert not any(event["event"] == "dispatch" for event in events)
+
+
+def test_diagnostic_servo_hold_times_out_when_inference_stalls(tmp_path):
+    """A diagnostic may not mask a stalled inference worker."""
+    clock = ManualClock()
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "diagnostic_timeout",
+        diagnostic_servo_hold=True,
+        monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+        max_sensor_to_result_ns=40_000_000,
+    )
+    assert controller.run() == "inference_timeout"
+    assert len(backend.steps) == 3
+    assert backend.holds == []
+
+
+def test_inference_audit_records_result_provenance_and_legacy_noise_mode(tmp_path):
+    """Audit provenance must describe the actual worker input, not a policy guess."""
+    clock = ManualClock()
+    clock.value = 1_000
+    provenance_result = InferenceResult(
+        chunk=np.zeros((50, 7), dtype=np.float32),
+        observed_ns=900,
+        started_ns=950,
+        finished_ns=990,
+        requested_ns=800,
+        cam1_captured_ns=700,
+        cam2_captured_ns=750,
+        input_state=np.arange(7, dtype=np.float32),
+        fixed_diffusion_noise_seed=17,
+        request_id=23,
+        image_enqueued=True,
+    )
+    provenance_root = tmp_path / "provenance"
+    provenance_controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=FakeWorker(provenance_result),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=provenance_root,
+        monotonic_ns=clock,
+        sleep=lambda _seconds: None,
+    )
+    assert provenance_controller.run(max_ticks=1) == "tick_limit"
+    event = next(
+        event
+        for event in read_events(provenance_root)
+        if event["event"] == "inference_result"
+    )
+    assert event["requested_ns"] == 800
+    assert event["cam1_captured_ns"] == 700
+    assert event["cam2_captured_ns"] == 750
+    assert event["input_state"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    assert event["fixed_diffusion_noise_seed"] == 17
+    assert event["request_id"] == 23
+    assert event["image_enqueued"] is True
+    assert event["noise_mode"] == "fixed_per_worker"
+    assert event["cam1_age_ns"] == 300
+    assert event["cam2_age_ns"] == 250
+    assert event["camera_skew_ns"] == 50
+
+    legacy_root = tmp_path / "legacy"
+    legacy_controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=FakeWorker(valid_result()),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=legacy_root,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+    assert legacy_controller.run(max_ticks=1) == "tick_limit"
+    legacy_event = next(
+        event
+        for event in read_events(legacy_root)
+        if event["event"] == "inference_result"
+    )
+    assert legacy_event["noise_mode"] == "fresh_per_inference"
 
 
 def test_controller_waits_for_worker_ready_before_connecting(tmp_path):
@@ -646,6 +1572,62 @@ def test_stale_inference_result_stops_before_dispatch(tmp_path):
     assert backend.disengaged is True
 
 
+def test_controller_dispatches_scheduler_blend_and_audits_trajectory_metadata(tmp_path):
+    clock = ManualClock()
+    backend = FakeBackend(step_result=BackendStepResult(
+        True,
+        "ok",
+        filtered_joint_target=np.arange(6, dtype=np.float64),
+        filter_clamped=("velocity",),
+        filter_reason="rate limited",
+    ))
+    backend.get_current_joint_velocities = lambda: np.arange(6, dtype=np.float64)
+    audit_root = tmp_path / "blended_dispatch"
+    worker = SequenceWorker([
+        result_with_chunk(np.zeros((50, 7), np.float32), observed_ns=0, finished_ns=0),
+        result_with_chunk(np.pad(np.full((50, 6), 10.0, np.float32), ((0, 0), (0, 1))),
+                          observed_ns=80_000_000, finished_ns=80_000_000),
+    ], release_on_take_calls={1, 5})
+    controller = AutonomyController(
+        backend=backend, frames=ReadyFrames(), worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32), mode=RunMode.DRY_RUN,
+        audit_root=audit_root, monotonic_ns=clock,
+        sleep=lambda seconds: clock.advance(seconds * 1e9),
+    )
+    assert controller.run(max_ticks=7) == "tick_limit"
+    sent = [entry[1][0] for entry in backend.steps]
+    assert sent[4] == 0.0
+    assert 0.0 < sent[5] < 10.0
+    dispatches = [e for e in read_events(audit_root) if e["event"] == "dispatch"]
+    assert {"action_time_ns", "block_id", "blend_weight", "outgoing_joint_target",
+            "incoming_joint_target", "blended_joint_target", "measured_q"} <= dispatches[-1].keys()
+    assert dispatches[-1]["filtered_joint_target"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    assert dispatches[-1]["filter_clamped"] == ["velocity"]
+    assert dispatches[-1]["filter_reason"] == "rate limited"
+    assert dispatches[-1]["measured_q"] == [0.0] * 6
+    assert dispatches[-1]["measured_dq"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+
+
+def test_dispatch_omits_malformed_optional_joint_velocity_telemetry(tmp_path):
+    backend = FakeBackend()
+    backend.get_current_joint_velocities = lambda: np.full(6, np.nan)
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path,
+    )
+    audit = MemoryAudit()
+    controller._dispatch(
+        audit,
+        np.array([0, 0, 0, 0, 0, 0, 0], np.float32),
+        measured_q=np.zeros(6),
+    )
+    assert audit.events[-1]["measured_dq"] is None
+
+
 def test_invalid_chunk_and_backend_rejection_fail_closed(tmp_path):
     invalid_backend = FakeBackend()
     invalid = AutonomyController(
@@ -743,7 +1725,9 @@ def test_overrun_resyncs_without_a_servoj_burst(tmp_path):
     assert len(backend.step_times_ns) == 3
     gaps = np.diff(backend.step_times_ns)
     assert np.all(gaps >= 20_000_000), gaps
-    assert [step[1][0] for step in backend.steps] == [1.0, 5.0, 6.0]
+    assert np.allclose(
+        [step[1][0] for step in backend.steps], [0.0, 2.5, 3.888]
+    )
 
 
 def test_stall_past_the_entire_chunk_fails_closed(tmp_path):
@@ -770,6 +1754,7 @@ def test_stall_past_the_entire_chunk_fails_closed(tmp_path):
 def test_dispatch_time_skips_rows_after_worker_stalls_mid_tick(tmp_path):
     """The action index is measured at servo dispatch, not tick entry."""
     clock = ManualClock()
+    audit_root = tmp_path / "dispatch_time_stall"
 
     class DelayedWorker(FakeWorker):
         def take_result(self):
@@ -785,12 +1770,17 @@ def test_dispatch_time_skips_rows_after_worker_stalls_mid_tick(tmp_path):
         worker=DelayedWorker(result_with_chunk(chunk)),
         state_reader=lambda: np.zeros(7, np.float32),
         mode=RunMode.DRY_RUN,
-        audit_root=tmp_path,
+        audit_root=audit_root,
         monotonic_ns=clock,
         sleep=lambda _seconds: None,
     )
     assert controller.run(max_ticks=1) == "tick_limit"
-    assert backend.steps[0][1][0] == 5.0
+    dispatch = next(
+        event for event in read_events(audit_root) if event["event"] == "dispatch"
+    )
+    assert backend.steps[0][1][0] == 0.0
+    assert dispatch["action_time_ns"] == 100_000_000
+    assert dispatch["incoming_joint_target"][0] == 5.0
 
 
 def test_dispatch_time_rejects_chunk_expired_by_worker_stall(tmp_path):
@@ -867,6 +1857,51 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="smolvla-controller-") as root:
         path = Path(root)
         test_dry_run_records_would_send_without_gripper_write(path)
+        test_controller_mirrors_prediction_and_dispatch_to_runtime_package(
+            path / "runtime_dispatch"
+        )
+        test_controller_assigns_distinct_request_ids_to_inference_rows_and_images(
+            path / "runtime_request_ids"
+        )
+        test_controller_records_each_diagnostic_servo_hold_without_gripper(
+            path / "runtime_servo_hold"
+        )
+        test_controller_records_watchdog_hold_to_runtime_package(
+            path / "runtime_hold"
+        )
+        test_controller_records_stale_prediction_before_latency_stop(
+            path / "runtime_stale"
+        )
+        test_controller_audits_result_ignored_by_scheduler_publication(
+            path / "ignored_publication"
+        )
+        test_controller_closes_worker_then_package_before_backend(
+            path / "runtime_close_order"
+        )
+        test_stalled_runtime_writer_timeout_allows_controller_cleanup(
+            path / "runtime_stalled_close"
+        )
+        test_worker_close_failure_cannot_skip_remaining_cleanup(
+            path / "worker_close_failure"
+        )
+        test_default_controller_closes_backend_before_failing_final_audit(
+            path / "default_close_order"
+        )
+        test_record_inference_failure_preserves_stale_stop_reason_and_cleanup(
+            path / "throwing_inference_recorder"
+        )
+        test_record_event_failure_is_ignored_after_primary_audit_write(
+            path / "throwing_event_recorder"
+        )
+        test_package_close_failure_cannot_skip_backend_or_audit_cleanup(
+            path / "throwing_close_recorder"
+        )
+        test_package_controller_cleans_up_after_failing_final_audit(
+            path / "package_final_audit_failure"
+        )
+        test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(path)
+        test_diagnostic_servo_hold_times_out_when_inference_stalls(path)
+        test_inference_audit_records_result_provenance_and_legacy_noise_mode(path)
         test_controller_waits_for_worker_ready_before_connecting(path)
         test_operator_stop_beats_worker_startup_interrupt(path)
         test_operator_stop_before_ready_never_connects_rtde(path)
@@ -881,6 +1916,8 @@ if __name__ == "__main__":
         test_dispatch_leaves_legacy_gripper_outcome_unconfirmed(path)
         test_generic_safety_hold_audits_blocked_gripper_permission(path)
         test_stale_inference_result_stops_before_dispatch(path)
+        test_controller_dispatches_scheduler_blend_and_audits_trajectory_metadata(path)
+        test_dispatch_omits_malformed_optional_joint_velocity_telemetry(path)
         test_invalid_chunk_and_backend_rejection_fail_closed(path)
         test_manual_stop_and_runtime_limit_are_audited(path)
         test_overrun_resyncs_without_a_servoj_burst(path)

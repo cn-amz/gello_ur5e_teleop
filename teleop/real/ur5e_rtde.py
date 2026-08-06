@@ -258,7 +258,8 @@ class UR5eRTDE:
         return q * config.SIM_TO_REAL_SIGN + config.SIM_TO_REAL_OFFSET
 
     def get_joint_velocities(self):
-        return np.asarray(self.receive.getActualQd(), dtype=np.float64)
+        qd = np.asarray(self.receive.getActualQd(), dtype=np.float64)
+        return qd * config.SIM_TO_REAL_SIGN
 
     def get_tcp_pose(self):
         """Measured TCP pose [x, y, z, rx, ry, rz] in the base frame."""

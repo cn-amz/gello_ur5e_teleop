@@ -34,6 +34,7 @@ from teleop.real.backends import (
     BackendStepResult, MirrorBackend, RealBackend, SimBackend,
 )
 from teleop.real import config as rc
+from teleop.real.ur5e_rtde import UR5eRTDE
 
 START = np.array([-1.57, -1.57, -1.57, -1.57, 1.57, 0.0])
 
@@ -145,6 +146,37 @@ check(f"peak acceleration {np.degrees(worst_a):.1f} <= cap {np.degrees(rc.MAX_JO
 check("the arm travelled", np.degrees(b.robot.sent[-1][0] - START[0]) > 90,
       f"{np.degrees(b.robot.sent[-1][0]-START[0]):.1f} deg")
 
+print("[3b] backend result exposes the filtered target without bypassing safety")
+b = new()
+result = b.step(START + np.radians([25, 0, 0, 0, 0, 0]) * rc.CONTROL_DT, 0.0)
+check("result carries the streamed safety target",
+      result.filtered_joint_target is not None and
+      np.allclose(result.filtered_joint_target, b.robot.sent[-1]))
+check("result carries safety clamp stages",
+      isinstance(result.filter_clamped, tuple))
+check("last safe target is a finite independent copy",
+      np.all(np.isfinite(b.last_safe_joint_target)) and
+      b.last_safe_joint_target is not b.filter.prev_target)
+check("missing fake velocity telemetry remains optional",
+      b.get_current_joint_velocities() is None)
+b.robot.get_joint_velocities = lambda: np.arange(6, dtype=np.float64)
+check("backend delegates available velocity telemetry",
+      np.array_equal(b.get_current_joint_velocities(), np.arange(6)))
+
+print("[3c] RTDE velocity telemetry uses the simulation joint convention")
+driver = UR5eRTDE(dry_run=True)
+driver.receive = type(
+    "FakeReceive", (), {"getActualQd": lambda self: np.arange(1, 7)}
+)()
+original_sign = rc.SIM_TO_REAL_SIGN
+rc.SIM_TO_REAL_SIGN = np.array([-1, 1, -1, 1, -1, 1], dtype=np.float64)
+try:
+    converted_velocity = driver.get_joint_velocities()
+finally:
+    rc.SIM_TO_REAL_SIGN = original_sign
+check("RTDE velocities apply SIM_TO_REAL_SIGN",
+      np.array_equal(converted_velocity, [-1, 2, -3, 4, -5, 6]))
+
 print("[4] outpacing the cap eventually disengages, never lurches")
 b = new()
 cmd = START.copy(); msg = None
@@ -159,12 +191,17 @@ check(f"largest single step {np.degrees(steps.max()):.4f} deg stayed within the 
 
 print("[5] TCP floor veto: the stream continues but the pose never advances")
 b = new(fk=lambda q: 0.01)
-for _ in range(30): b.step(START + np.radians([2,0,0,0,0,0]), 0.0)
+floor_result = None
+for _ in range(30):
+    floor_result = b.step(START + np.radians([2,0,0,0,0,0]), 0.0)
 check("servoJ stream kept alive", len(b.robot.sent) == 30)
 moved = max(float(np.max(np.abs(s - START))) for s in b.robot.sent)
 check("every sent target equals the held pose", moved < 1e-12,
       f"max deviation {np.degrees(moved):.9f} deg")
 check("counted as floor vetoes", b.filter.stats["floor_vetoed"] == 30)
+check("floor veto reports the previously held target and reason",
+      np.allclose(floor_result.filtered_joint_target, START) and
+      "below floor" in floor_result.filter_reason)
 
 print("[6] a floor veto engaged mid-motion stops descent")
 heights = {"z": 0.35}

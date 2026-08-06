@@ -1,5 +1,6 @@
-"""Latency-aware consumption of fixed-size joint action chunks."""
+"""Time-aligned composition of fixed-size joint action chunks."""
 
+from dataclasses import dataclass
 import math
 
 import numpy as np
@@ -12,79 +13,233 @@ class InvalidActionChunk(ValueError):
 
 
 class StaleActionChunk(RuntimeError):
-    """All actions in a result describe instants that already passed."""
+    """No trajectory target exists for a requested control instant."""
+
+
+@dataclass(frozen=True)
+class ActionPublication:
+    """Audit data for a policy block installed at a control dispatch."""
+
+    block_id: int
+    first_action_index: int
+    first_action_position: float
+
+
+@dataclass(frozen=True)
+class ScheduledAction:
+    """A composite action and the targets used to compose its arm joints."""
+
+    action: np.ndarray
+    action_time_ns: int
+    block_id: int
+    outgoing_block_id: int | None
+    blend_weight: float
+    outgoing_joint_target: np.ndarray
+    incoming_joint_target: np.ndarray
+
+
+@dataclass(frozen=True)
+class _TrajectorySample:
+    joints: np.ndarray
+    gripper: float
+    block_id: int | None
+
+
+@dataclass(frozen=True)
+class _ConstantTrajectory:
+    joints: np.ndarray
+
+    def sample(self, at_ns):
+        return _TrajectorySample(self.joints.copy(), 0.0, None)
+
+    def covers(self, start_ns, end_ns):
+        return True
+
+
+@dataclass(frozen=True)
+class _PolicyBlock:
+    block_id: int
+    chunk: np.ndarray
+    observed_ns: int
+    control_dt_ns: int
+
+    def sample(self, at_ns):
+        position = (int(at_ns) - self.observed_ns) / self.control_dt_ns
+        if position < 0.0 or position > self.chunk.shape[0] - 1:
+            raise StaleActionChunk("policy block cannot provide a target at dispatch")
+
+        lower = math.floor(position)
+        upper = math.ceil(position)
+        fraction = position - lower
+        joints = self.chunk[lower, :6] * (1.0 - fraction) + self.chunk[upper, :6] * fraction
+        gripper = float(self.chunk[min(upper, self.chunk.shape[0] - 1), 6])
+        return _TrajectorySample(joints.astype(np.float64, copy=True), gripper, self.block_id)
+
+    def covers(self, start_ns, end_ns):
+        first_ns = self.observed_ns
+        last_ns = self.observed_ns + (self.chunk.shape[0] - 1) * self.control_dt_ns
+        return first_ns <= int(start_ns) and int(end_ns) <= last_ns
+
+
+@dataclass(frozen=True)
+class _BlendTrajectory:
+    outgoing: object
+    incoming: _PolicyBlock
+    started_ns: int
+    ends_ns: int
+
+    def sample(self, at_ns):
+        if int(at_ns) >= self.ends_ns:
+            return self.incoming.sample(at_ns)
+        outgoing = self.outgoing.sample(at_ns)
+        incoming = self.incoming.sample(at_ns)
+        span_ns = self.ends_ns - self.started_ns
+        progress = min(1.0, max(0.0, (int(at_ns) - self.started_ns) / span_ns))
+        weight = 3.0 * progress * progress - 2.0 * progress * progress * progress
+        joints = outgoing.joints * (1.0 - weight) + incoming.joints * weight
+        return _TrajectorySample(joints, incoming.gripper, self.incoming.block_id)
+
+    def covers(self, start_ns, end_ns):
+        start_ns = int(start_ns)
+        end_ns = int(end_ns)
+        if start_ns >= self.ends_ns:
+            return self.incoming.covers(start_ns, end_ns)
+        before_completion_ns = min(end_ns, self.ends_ns)
+        return (
+            self.outgoing.covers(start_ns, before_completion_ns)
+            and self.incoming.covers(start_ns, end_ns)
+        )
+
+    def scheduled_action(self, at_ns):
+        if int(at_ns) >= self.ends_ns:
+            incoming = self.incoming.sample(at_ns)
+            action = np.empty(7, dtype=np.float32)
+            action[:6] = incoming.joints
+            action[6] = incoming.gripper
+            return ScheduledAction(
+                action=action.copy(),
+                action_time_ns=int(at_ns),
+                block_id=self.incoming.block_id,
+                outgoing_block_id=None,
+                blend_weight=1.0,
+                outgoing_joint_target=incoming.joints.astype(np.float64, copy=True),
+                incoming_joint_target=incoming.joints.astype(np.float64, copy=True),
+            )
+        outgoing = self.outgoing.sample(at_ns)
+        incoming = self.incoming.sample(at_ns)
+        span_ns = self.ends_ns - self.started_ns
+        progress = min(1.0, max(0.0, (int(at_ns) - self.started_ns) / span_ns))
+        weight = 3.0 * progress * progress - 2.0 * progress * progress * progress
+        joints = outgoing.joints * (1.0 - weight) + incoming.joints * weight
+        action = np.empty(7, dtype=np.float32)
+        action[:6] = joints
+        action[6] = incoming.gripper
+        return ScheduledAction(
+            action=action.copy(),
+            action_time_ns=int(at_ns),
+            block_id=self.incoming.block_id,
+            outgoing_block_id=outgoing.block_id,
+            blend_weight=weight,
+            outgoing_joint_target=outgoing.joints.astype(np.float64, copy=True),
+            incoming_joint_target=incoming.joints.astype(np.float64, copy=True),
+        )
 
 
 class ActionChunkScheduler:
-    """Keep one newest valid plan and yield one action per control tick."""
+    """Sample policy chunks by global time and blend replacement plans safely."""
+
+    _BLEND_DURATION_NS = 200_000_000
 
     def __init__(self, control_dt_ns, chunk_size=50, action_dim=7):
         self.control_dt_ns = int(control_dt_ns)
         self.chunk_size = int(chunk_size)
         self.action_dim = int(action_dim)
-        self._chunk = None
-        self._index = None
-        self._observed_ns = None
+        self._active = None
+        self._latest_observed_ns = None
+        self._next_block_id = 0
 
-    @property
-    def active_index(self):
-        return self._index
+    def seed(self, joints, at_ns):
+        """Begin a controller session with a constant, finite arm target."""
+        joints = np.asarray(joints)
+        if joints.shape != (6,):
+            raise InvalidActionChunk("seed joints must have shape (6,)")
+        if not np.all(np.isfinite(joints)):
+            raise InvalidActionChunk("seed joints contain non-finite values")
+        with np.errstate(over="ignore", invalid="ignore"):
+            joints = np.asarray(joints, dtype=np.float32)
+        if not np.all(np.isfinite(joints)):
+            raise InvalidActionChunk("seed joints cannot be represented as finite float32")
+        int(at_ns)
+        self._active = _ConstantTrajectory(joints.astype(np.float64, copy=True))
+        self._latest_observed_ns = None
+        self._next_block_id = 0
 
-    def publish(self, result: InferenceResult):
-        """Install a newer plan and return its first still-timely action index."""
-        self._validate_result(result)
-        if self._observed_ns is not None and result.observed_ns <= self._observed_ns:
+    def publish(self, result: InferenceResult, dispatch_ns):
+        """Blend a newer policy block into the trajectory at ``dispatch_ns``."""
+        chunk = self._validate_result(result)
+        if (
+            self._latest_observed_ns is not None
+            and result.observed_ns <= self._latest_observed_ns
+        ):
             return None
-        first_index = math.ceil(
-            (result.finished_ns - result.observed_ns) / self.control_dt_ns
-        )
-        if first_index < 0 or first_index >= self.chunk_size:
-            raise StaleActionChunk(
-                f"action chunk expired at index {first_index} of {self.chunk_size}"
-            )
-        self._chunk = np.asarray(result.chunk, dtype=np.float32).copy()
-        self._index = first_index
-        self._observed_ns = result.observed_ns
-        return first_index
 
-    def next_action(self):
-        """Return one independent action copy or None when no plan remains."""
-        return self.next_action_at(None)
+        dispatch_ns = int(dispatch_ns)
+        first_position = (dispatch_ns - result.observed_ns) / self.control_dt_ns
+        first_index = math.ceil(first_position)
+        block = _PolicyBlock(
+            block_id=self._next_block_id,
+            chunk=chunk,
+            observed_ns=int(result.observed_ns),
+            control_dt_ns=self.control_dt_ns,
+        )
+        outgoing = self._active
+        blend_ends_ns = dispatch_ns + self._BLEND_DURATION_NS
+        if not block.covers(dispatch_ns, blend_ends_ns):
+            raise StaleActionChunk(
+                f"action chunk cannot cover 200 ms blend from index {first_index}"
+            )
+        if outgoing is not None and not outgoing.covers(dispatch_ns, blend_ends_ns):
+            raise StaleActionChunk(
+                "active trajectory cannot cover 200 ms blend at dispatch"
+            )
+
+        if outgoing is None:
+            self._active = block
+        else:
+            self._active = _BlendTrajectory(
+                outgoing=outgoing,
+                incoming=block,
+                started_ns=dispatch_ns,
+                ends_ns=blend_ends_ns,
+            )
+        self._latest_observed_ns = block.observed_ns
+        self._next_block_id += 1
+        return ActionPublication(block.block_id, first_index, first_position)
 
     def next_action_at(self, dispatch_ns):
-        """Return an action timely at *dispatch_ns*, or fail if all expired.
-
-        A control-loop stall must not make the robot replay the plan's old
-        intermediate targets.  ``dispatch_ns`` fast-forwards to the first
-        action whose scheduled instant has not passed.  ``None`` retains the
-        simple sequential behavior useful to offline unit tests.
-        """
-        if self._chunk is None or self._index is None or self._index >= self.chunk_size:
+        """Return the finite composite action due at exactly ``dispatch_ns``."""
+        if self._active is None:
             return None
-        if dispatch_ns is not None:
-            earliest_index = max(0, math.ceil(
-                (int(dispatch_ns) - self._observed_ns) / self.control_dt_ns
-            ))
-            if earliest_index >= self.chunk_size:
-                self._deactivate()
-                raise StaleActionChunk(
-                    f"action chunk expired before dispatch at index "
-                    f"{earliest_index} of {self.chunk_size}"
-                )
-            self._index = max(self._index, earliest_index)
-            if self._index >= self.chunk_size:
-                self._deactivate()
-                return None
-        action = self._chunk[self._index].copy()
-        self._index += 1
-        if self._index >= self.chunk_size:
-            self._deactivate()
-        return action
+        dispatch_ns = int(dispatch_ns)
+        try:
+            if isinstance(self._active, _BlendTrajectory):
+                return self._active.scheduled_action(dispatch_ns)
+            sample = self._active.sample(dispatch_ns)
+        except StaleActionChunk:
+            raise
 
-    def _deactivate(self):
-        """Drop a consumed plan but retain its timestamp against old results."""
-        self._chunk = None
-        self._index = None
+        action = np.empty(7, dtype=np.float32)
+        action[:6] = sample.joints
+        action[6] = sample.gripper
+        return ScheduledAction(
+            action=action.copy(),
+            action_time_ns=dispatch_ns,
+            block_id=-1 if sample.block_id is None else sample.block_id,
+            outgoing_block_id=None,
+            blend_weight=1.0,
+            outgoing_joint_target=sample.joints.astype(np.float64, copy=True),
+            incoming_joint_target=sample.joints.astype(np.float64, copy=True),
+        )
 
     def _validate_result(self, result):
         if not isinstance(result, InferenceResult):
@@ -96,5 +251,12 @@ class ActionChunkScheduler:
             )
         if not np.all(np.isfinite(chunk)):
             raise InvalidActionChunk("action chunk contains non-finite values")
+        with np.errstate(over="ignore", invalid="ignore"):
+            float32_chunk = np.asarray(chunk, dtype=np.float32)
+        if not np.all(np.isfinite(float32_chunk)):
+            raise InvalidActionChunk(
+                "action chunk cannot be represented as finite float32"
+            )
         if result.finished_ns < result.observed_ns:
             raise InvalidActionChunk("result timestamp precedes observation")
+        return float32_chunk.copy()
