@@ -51,6 +51,8 @@ def test_cli_defaults_to_dry_run_and_disables_gripper(tmp_path):
     assert observed["models_dir"] == Path("models")
     assert observed["mode"] is RunMode.DRY_RUN
     assert observed["use_gripper"] is False
+    assert observed["record_runtime_package"] is False
+    assert observed["runtime_package_root"] == autonomy.DEFAULT_RUNTIME_PACKAGE_ROOT
     assert session.controller.ran is True
     assert session.closed is True
 
