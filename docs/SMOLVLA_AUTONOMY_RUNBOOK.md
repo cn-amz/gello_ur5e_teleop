@@ -206,6 +206,22 @@ print(np.load(root + "/control.npz")["filtered_joint_target"].shape)
 PY
 ```
 
+### 4.1 录制后 TCP 轨迹分析（离线只读）
+
+下列工具完全离线、只读：它使用记录的 `measured_q` 在真实 RTDE `base_link` 坐标中重建
+`gripper_pinch`，不会连接或控制 RTDE、相机、夹爪或推理工作进程。报告刻意写入 `/tmp`，因为录制后
+数据盘可能会以只读方式挂载。
+
+```bash
+export RUN=$(ls -dt /media/kaly-guo/gello_data/smolvla_diagnostics/run_* | head -1)
+export REPORT="/tmp/$(basename "$RUN")_analysis_$(date +%s%N)"
+/home/kaly-guo/anaconda3/envs/smolvla_ur5e/bin/python \
+  -m smolvla_edge_deploy.edge.analyze_runtime_package \
+  --run "$RUN" --output "$REPORT"
+eog "$REPORT/tcp_trajectory.svg"
+eog "$REPORT/joint_tracking.svg"
+```
+
 ## 5. 闭环往复诊断（仅由操作员手动短时执行）
 
 仅当第 1、2 节通过后，才可在**相同初始姿态**下逐条运行以下三个短时真机试验。每次开始前确认
