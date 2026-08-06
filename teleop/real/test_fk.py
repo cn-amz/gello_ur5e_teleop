@@ -3,6 +3,7 @@
 import os
 import sys
 
+import mujoco
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
@@ -29,6 +30,19 @@ def test_position_checker_returns_base_link_tcp_and_matches_height():
     assert xyz.shape == (3,)
     assert np.all(np.isfinite(xyz))
     assert abs(xyz[2] - height(q)) < 1e-9
+    scratch = mujoco.MjData(teleop.model)
+    scratch.qpos[teleop.joint_qpos_ids] = q
+    mujoco.mj_kinematics(teleop.model, scratch)
+    base_id = teleop.model.body("base").id
+    tcp_id = teleop.model.site("gripper_pinch").id
+    in_menagerie_base = (
+        scratch.xmat[base_id].reshape(3, 3).T
+        @ (scratch.site_xpos[tcp_id] - scratch.xpos[base_id])
+    )
+    assert np.allclose(
+        xyz,
+        [-in_menagerie_base[0], -in_menagerie_base[1], in_menagerie_base[2]],
+    )
     xyz[:] = 0.0
     assert not np.allclose(position(q), 0.0)
 

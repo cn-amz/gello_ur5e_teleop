@@ -4,6 +4,9 @@ import mujoco
 import numpy as np
 
 
+RZ_PI = np.diag([-1.0, -1.0, 1.0])
+
+
 class MujocoTcpPositionChecker:
     """Evaluate the gripper TCP position in the real UR5e base convention."""
 
@@ -21,7 +24,7 @@ class MujocoTcpPositionChecker:
         tcp_world = self._data.site_xpos[self._tcp_site_id]
         base_pos = self._data.xpos[self._base_id]
         base_rot = self._data.xmat[self._base_id].reshape(3, 3)
-        return (base_rot.T @ (tcp_world - base_pos)).copy()
+        return ((base_rot @ RZ_PI).T @ (tcp_world - base_pos)).copy()
 
 
 class MujocoTcpHeightChecker:
