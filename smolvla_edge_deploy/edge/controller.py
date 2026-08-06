@@ -48,6 +48,7 @@ class AutonomyController:
         worker_startup_poll_ns=50_000_000,
         stop_requested=lambda: False,
         diagnostic_servo_hold=False,
+        runtime_package=None,
     ):
         self.backend = backend
         self.frames = frames
@@ -65,6 +66,7 @@ class AutonomyController:
         self.worker_startup_poll_ns = int(worker_startup_poll_ns)
         self.stop_requested = stop_requested
         self.diagnostic_servo_hold = bool(diagnostic_servo_hold)
+        self.runtime_package = runtime_package
         self._servo_hold_target = None
         self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
         self.state = RunState.INIT
@@ -160,6 +162,14 @@ class AutonomyController:
                 # the instant immediately before selecting the servo target.
                 dispatch_ns = self.monotonic_ns()
                 if result is not None:
+                    if self.runtime_package is not None:
+                        self.runtime_package.record_inference(
+                            result,
+                            dispatch_ns=dispatch_ns,
+                            image_enqueued=bool(
+                                getattr(result, "image_enqueued", False)
+                            ),
+                        )
                     latency_ns = dispatch_ns - result.observed_ns
                     if latency_ns > self.max_sensor_to_result_ns:
                         raise StopRun("inference_timeout")
@@ -176,14 +186,13 @@ class AutonomyController:
                         if publication is not None:
                             pending_since_ns = None
                             has_selectable_action = True
-                    if publication is not None or self.diagnostic_servo_hold:
-                        self._write_inference_result(
-                            audit,
-                            result,
-                            latency_ns=latency_ns,
-                            dispatch_ns=dispatch_ns,
-                            publication=publication,
-                        )
+                    self._write_inference_result(
+                        audit,
+                        result,
+                        latency_ns=latency_ns,
+                        dispatch_ns=dispatch_ns,
+                        publication=publication,
+                    )
                 if self.diagnostic_servo_hold:
                     if (pending_since_ns is not None and
                             dispatch_ns - pending_since_ns >
@@ -246,9 +255,12 @@ class AutonomyController:
             if connected:
                 self.backend.disengage()
             self.worker.close()
-            self.backend.close()
             if audit_started:
                 self._write(audit, "state", state=self.state.value, reason=reason)
+            if self.runtime_package is not None:
+                self.runtime_package.close(reason)
+            self.backend.close()
+            if audit_started:
                 audit.close()
         return reason
 
@@ -312,7 +324,7 @@ class AutonomyController:
         self._write(
             audit,
             "servo_hold_dispatch",
-            raw_action=target,
+            raw_action=[*target, None],
             joint_target=target,
             gripper_ctrl=None,
             backend_ok=bool(ok),
@@ -377,6 +389,10 @@ class AutonomyController:
             getattr(result, "cam2_captured_ns", None)
         )
         payload = {
+            "request_id": self._optional_integer(
+                getattr(result, "request_id", None)
+            ),
+            "image_enqueued": bool(getattr(result, "image_enqueued", False)),
             "observed_ns": result.observed_ns,
             "finished_ns": result.finished_ns,
             "latency_ns": latency_ns,
@@ -463,12 +479,13 @@ class AutonomyController:
         return self._finite_joint_vector(velocities)
 
     def _write(self, audit, event, **payload):
-        audit.write(
-            {
-                "event": event,
-                "monotonic_ns": self.monotonic_ns(),
-                "mode": self.mode.value,
-                "would_send": self.mode is RunMode.DRY_RUN,
-                **payload,
-            }
-        )
+        record = {
+            "event": event,
+            "monotonic_ns": self.monotonic_ns(),
+            "mode": self.mode.value,
+            "would_send": self.mode is RunMode.DRY_RUN,
+            **payload,
+        }
+        audit.write(record)
+        if self.runtime_package is not None:
+            self.runtime_package.record_event(record)

@@ -18,6 +18,7 @@ from smolvla_edge_deploy.edge.autonomy_types import (
 )
 from smolvla_edge_deploy.edge.controller import AutonomyController, RunMode
 from smolvla_edge_deploy.edge.autonomy import RobotStateReader
+from smolvla_edge_deploy.edge.runtime_package import RuntimePackageRecorder
 from teleop.real.backends import BackendStepResult, RealBackend
 
 
@@ -251,6 +252,236 @@ def test_dry_run_records_would_send_without_gripper_write(tmp_path):
     assert dispatch["joint_target"] == [0.0] * 6
 
 
+def test_controller_mirrors_prediction_and_dispatch_to_runtime_package(tmp_path):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    result = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+        requested_ns=0,
+        cam1_captured_ns=0,
+        cam2_captured_ns=0,
+        input_state=np.arange(7, dtype=np.float32),
+        request_id=9,
+        image_enqueued=True,
+    )
+    controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=FakeWorker(result),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=1) == "tick_limit"
+
+    inference = np.load(package.path / "inference.npz")
+    control = np.load(package.path / "control.npz")
+    assert inference["request_id"].tolist() == [9]
+    assert inference["image_enqueued"].tolist() == [True]
+    assert np.array_equal(inference["raw_action_chunk"][0], result.chunk)
+    assert control["event_type"].tolist() == ["dispatch"]
+
+
+def test_controller_records_each_diagnostic_servo_hold_without_gripper(tmp_path):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    result = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+        requested_ns=0,
+        cam1_captured_ns=0,
+        cam2_captured_ns=0,
+        input_state=np.arange(7, dtype=np.float32),
+        request_id=10,
+        image_enqueued=True,
+    )
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(result),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        diagnostic_servo_hold=True,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=3) == "tick_limit"
+
+    inference = np.load(package.path / "inference.npz")
+    control = np.load(package.path / "control.npz")
+    assert inference["request_id"].tolist() == [10]
+    assert control["event_type"].tolist() == ["servo_hold_dispatch"] * 3
+    assert np.isnan(control["gripper_ctrl"]).all()
+    assert all(step[2] is None for step in backend.steps)
+
+
+def test_controller_records_watchdog_hold_to_runtime_package(tmp_path):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=1) == "tick_limit"
+
+    control = np.load(package.path / "control.npz")
+    assert control["event_type"].tolist() == ["hold"]
+    assert np.isnan(control["gripper_ctrl"]).all()
+    assert backend.steps == []
+    assert len(backend.holds) == 1
+
+
+def test_controller_records_stale_prediction_before_latency_stop(tmp_path):
+    package = RuntimePackageRecorder(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    result = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=1,
+        request_id=91,
+        image_enqueued=False,
+    )
+    backend = FakeBackend()
+    controller = AutonomyController(
+        backend=backend,
+        frames=ReadyFrames(),
+        worker=FakeWorker(result),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=FakeClock(),
+        sleep=lambda _seconds: None,
+        max_sensor_to_result_ns=1,
+    )
+
+    assert controller.run(max_ticks=1) == "inference_timeout"
+
+    inference = np.load(package.path / "inference.npz")
+    control = np.load(package.path / "control.npz")
+    assert inference["request_id"].tolist() == [91]
+    assert inference["image_enqueued"].tolist() == [False]
+    assert control["event_type"].tolist() == []
+    assert backend.steps == []
+
+
+def test_controller_audits_result_ignored_by_scheduler_publication(tmp_path):
+    first = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=1,
+        finished_ns=2,
+        request_id=31,
+    )
+    duplicate = InferenceResult(
+        chunk=np.ones((50, 7), np.float32),
+        observed_ns=0,
+        started_ns=3,
+        finished_ns=4,
+        request_id=32,
+    )
+    audit_root = tmp_path / "audit"
+    controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=ReadyFrames(),
+        worker=SequenceWorker([first, duplicate], release_on_take_calls={1, 2}),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=audit_root,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=2) == "tick_limit"
+
+    results = [
+        event for event in read_events(audit_root)
+        if event["event"] == "inference_result"
+    ]
+    assert [event["request_id"] for event in results] == [31, 32]
+    assert "block_id" in results[0]
+    assert "block_id" not in results[1]
+
+
+def test_controller_closes_worker_then_package_before_backend(tmp_path):
+    order = []
+
+    class OrderedWorker(FakeWorker):
+        def close(self):
+            super().close()
+            order.append("worker_close")
+
+    worker = OrderedWorker()
+
+    class OrderedPackage(RuntimePackageRecorder):
+        def record_event(self, event):
+            super().record_event(event)
+            if event.get("state") == "stopped":
+                order.append("stopped_event")
+
+        def close(self, reason):
+            assert worker.closed is True
+            order.append("package_close")
+            super().close(reason)
+
+    class OrderedBackend(FakeBackend):
+        def close(self):
+            super().close()
+            order.append("backend_close")
+
+    package = OrderedPackage(
+        tmp_path / "packages", manifest={"schema_version": 1}
+    )
+    package.start()
+    controller = AutonomyController(
+        backend=OrderedBackend(),
+        frames=ReadyFrames(),
+        worker=worker,
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.DRY_RUN,
+        audit_root=tmp_path / "audit",
+        runtime_package=package,
+        monotonic_ns=ManualClock(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert controller.run(max_ticks=1) == "tick_limit"
+    assert order == [
+        "worker_close", "stopped_event", "package_close", "backend_close"
+    ]
+
+
 def test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(tmp_path):
     """The diagnostic must exercise servoJ through the safety backend only."""
     backend = FakeBackend()
@@ -327,6 +558,8 @@ def test_inference_audit_records_result_provenance_and_legacy_noise_mode(tmp_pat
         cam2_captured_ns=750,
         input_state=np.arange(7, dtype=np.float32),
         fixed_diffusion_noise_seed=17,
+        request_id=23,
+        image_enqueued=True,
     )
     provenance_root = tmp_path / "provenance"
     provenance_controller = AutonomyController(
@@ -350,6 +583,8 @@ def test_inference_audit_records_result_provenance_and_legacy_noise_mode(tmp_pat
     assert event["cam2_captured_ns"] == 750
     assert event["input_state"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
     assert event["fixed_diffusion_noise_seed"] == 17
+    assert event["request_id"] == 23
+    assert event["image_enqueued"] is True
     assert event["noise_mode"] == "fixed_per_worker"
     assert event["cam1_age_ns"] == 300
     assert event["cam2_age_ns"] == 250
@@ -1073,6 +1308,24 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="smolvla-controller-") as root:
         path = Path(root)
         test_dry_run_records_would_send_without_gripper_write(path)
+        test_controller_mirrors_prediction_and_dispatch_to_runtime_package(
+            path / "runtime_dispatch"
+        )
+        test_controller_records_each_diagnostic_servo_hold_without_gripper(
+            path / "runtime_servo_hold"
+        )
+        test_controller_records_watchdog_hold_to_runtime_package(
+            path / "runtime_hold"
+        )
+        test_controller_records_stale_prediction_before_latency_stop(
+            path / "runtime_stale"
+        )
+        test_controller_audits_result_ignored_by_scheduler_publication(
+            path / "ignored_publication"
+        )
+        test_controller_closes_worker_then_package_before_backend(
+            path / "runtime_close_order"
+        )
         test_diagnostic_servo_hold_uses_step_with_one_seeded_target_and_no_gripper(path)
         test_diagnostic_servo_hold_times_out_when_inference_stalls(path)
         test_inference_audit_records_result_provenance_and_legacy_noise_mode(path)
