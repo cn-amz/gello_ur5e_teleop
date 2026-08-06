@@ -170,6 +170,73 @@ def test_worker_handle_reports_live_startup_as_pending():
     assert handle.raise_if_failed(timeout_s=0.001) is False
 
 
+def test_worker_handle_reports_incomplete_image_drain_after_shutdown_timeout():
+    class FakeManager:
+        def __init__(self):
+            self.shutdown_called = False
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+    class FakeObservations:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeStopEvent:
+        def __init__(self):
+            self.set_called = False
+
+        def set(self):
+            self.set_called = True
+
+    class StalledProcess:
+        def __init__(self):
+            self.alive = True
+            self.join_timeouts = []
+            self.terminate_called = False
+
+        def join(self, timeout):
+            self.join_timeouts.append(timeout)
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            self.terminate_called = True
+            self.alive = False
+
+    class ImageDrainState:
+        value = 0
+
+    manager = FakeManager()
+    observations = FakeObservations()
+    stop_event = FakeStopEvent()
+    process = StalledProcess()
+    handle = InferenceWorkerHandle(
+        context=None,
+        manager=manager,
+        process=process,
+        observations=observations,
+        results=None,
+        status=None,
+        stop_event=stop_event,
+        image_drain_state=ImageDrainState(),
+    )
+
+    status = handle.close()
+
+    assert status.timed_out is True
+    assert status.image_drain_complete is False
+    assert process.join_timeouts == [2.0, 1.0]
+    assert process.terminate_called is True
+    assert stop_event.set_called is True
+    assert observations.closed is True
+    assert manager.shutdown_called is True
+
+
 def test_worker_launch_inherits_cuda_libraries_before_spawn():
     """LD_LIBRARY_PATH must exist when Python's spawned loader starts."""
     observed = {}
@@ -244,7 +311,10 @@ def test_worker_launch_inherits_cuda_libraries_before_spawn():
     finally:
         worker_module.mp.get_context = original_context
         worker_module.cuda_child_environment = original_environment
-    handle.close()
+    try:
+        assert handle._image_drain_state is None
+    finally:
+        handle.close()
     assert observed["ld_library_path_at_start"] == "/test/cublas:/test/cudnn"
     assert os.environ.get("LD_LIBRARY_PATH") == original_ld_library_path
 
@@ -403,6 +473,7 @@ if __name__ == "__main__":
     test_worker_skips_image_recording_without_a_runtime_package()
     test_worker_handle_surfaces_child_startup_failure()
     test_worker_handle_reports_live_startup_as_pending()
+    test_worker_handle_reports_incomplete_image_drain_after_shutdown_timeout()
     test_worker_launch_inherits_cuda_libraries_before_spawn()
     test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload()
     test_shared_observation_mailbox_preserves_request_id_in_snapshot()

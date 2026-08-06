@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -41,6 +42,8 @@ def test_runtime_package_writes_inference_control_and_manifest(tmp_path):
     inference = np.load(package / "inference.npz")
     control = np.load(package / "control.npz")
     assert inference["request_id"].tolist() == [42]
+    assert inference["cam1_image_path"].tolist() == ["frames/cam1/42.jpg"]
+    assert inference["cam2_image_path"].tolist() == ["frames/cam2/42.jpg"]
     assert inference["raw_action_chunk"].shape == (1, 50, 7)
     assert control["event_type"].tolist() == ["dispatch"]
     assert json.loads((package / "manifest.json").read_text())["schema_version"] == 1
@@ -81,6 +84,42 @@ def test_runtime_package_preserves_inference_with_missing_optional_values(tmp_pa
     assert np.isnan(inference["input_state"]).all()
     assert inference["fixed_diffusion_noise_seed"].tolist() == [-1]
     assert inference["fixed_diffusion_noise_seed_valid"].tolist() == [False]
+
+
+def test_runtime_package_close_times_out_if_finalization_stalls(tmp_path):
+    recorder = RuntimePackageRecorder(
+        tmp_path,
+        manifest={"schema_version": 1},
+        shutdown_timeout_s=0.05,
+    )
+    package = recorder.start()
+    entered = threading.Event()
+    release = threading.Event()
+    original_write_npz = recorder._write_npz
+
+    def stalled_write_npz(filename, arrays):
+        entered.set()
+        release.wait(timeout=2.0)
+        original_write_npz(filename, arrays)
+
+    recorder._write_npz = stalled_write_npz
+    started = time.monotonic()
+    try:
+        status = recorder.close("stalled_writer")
+        elapsed = time.monotonic() - started
+        assert entered.wait(timeout=0.5)
+        assert elapsed < 0.5
+        assert status.timed_out is True
+        assert status.incomplete is True
+        assert recorder.shutdown_status == status
+    finally:
+        release.set()
+        if recorder._thread is not None:
+            recorder._thread.join(timeout=1.0)
+
+    summary = json.loads((package / "summary.json").read_text())
+    assert summary["shutdown_timed_out"] is True
+    assert summary["shutdown_incomplete"] is True
 
 
 def test_image_recorder_writes_two_jpegs_named_by_request_id(tmp_path):
@@ -136,6 +175,48 @@ def test_image_recorder_records_encoder_failure_in_summary(tmp_path):
     assert json.loads((tmp_path / "image_summary.json").read_text())["failed_pairs"] == 1
 
 
+def test_image_recorder_close_times_out_if_image_write_stalls(tmp_path):
+    (tmp_path / "frames" / "cam1").mkdir(parents=True)
+    (tmp_path / "frames" / "cam2").mkdir(parents=True)
+    images = InferenceImageRecorder(
+        tmp_path,
+        max_pairs=1,
+        shutdown_timeout_s=0.05,
+    )
+    images.start()
+    entered = threading.Event()
+    release = threading.Event()
+    original_write_pair = images._write_pair
+
+    def stalled_write_pair(*args):
+        entered.set()
+        release.wait(timeout=2.0)
+        original_write_pair(*args)
+
+    images._write_pair = stalled_write_pair
+    assert images.offer(
+        71,
+        np.zeros((2, 2, 3), dtype=np.uint8),
+        np.zeros((2, 2, 3), dtype=np.uint8),
+    ) is True
+    assert entered.wait(timeout=1.0)
+    started = time.monotonic()
+    try:
+        status = images.close()
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.5
+        assert status.timed_out is True
+        assert status.incomplete is True
+    finally:
+        release.set()
+        if images._thread is not None:
+            images._thread.join(timeout=1.0)
+
+    summary = json.loads((tmp_path / "image_summary.json").read_text())
+    assert summary["shutdown_timed_out"] is True
+    assert summary["shutdown_incomplete"] is True
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -146,6 +227,9 @@ if __name__ == "__main__":
         test_runtime_package_preserves_inference_with_missing_optional_values(
             root / "optional"
         )
+        test_runtime_package_close_times_out_if_finalization_stalls(
+            root / "stalled-parent-writer"
+        )
         images_root = root / "images"
         images_root.mkdir()
         test_image_recorder_writes_two_jpegs_named_by_request_id(images_root)
@@ -154,4 +238,9 @@ if __name__ == "__main__":
         failure_root = root / "failure"
         failure_root.mkdir()
         test_image_recorder_records_encoder_failure_in_summary(failure_root)
+        stalled_images_root = root / "stalled-image-writer"
+        stalled_images_root.mkdir()
+        test_image_recorder_close_times_out_if_image_write_stalls(
+            stalled_images_root
+        )
     print("PASS runtime package")

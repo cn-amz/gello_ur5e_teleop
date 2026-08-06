@@ -17,6 +17,16 @@ from .environment import cuda_child_environment, temporary_environment
 
 
 _CHILD_LAUNCH_LOCK = threading.Lock()
+_WORKER_SHUTDOWN_TIMEOUT_S = 2.0
+_WORKER_TERMINATE_TIMEOUT_S = 1.0
+
+
+@dataclass(frozen=True)
+class InferenceWorkerShutdownStatus:
+    """Parent-visible result of the worker's finite shutdown window."""
+
+    timed_out: bool
+    image_drain_complete: bool | None
 
 
 class FixedDiffusionNoise:
@@ -261,6 +271,7 @@ def _worker_main(
     models_dir,
     fixed_diffusion_noise_seed,
     runtime_package_path,
+    image_drain_state,
 ):
     observations = None
     image_recorder = None
@@ -317,13 +328,18 @@ def _worker_main(
         failure = traceback.format_exc()
         status.put(("error", failure))
     finally:
+        image_drain_complete = None
         try:
             if image_recorder is not None:
-                image_recorder.close()
+                image_shutdown = image_recorder.close()
+                image_drain_complete = bool(image_shutdown.complete)
         except BaseException:
+            image_drain_complete = False
             if failure is None:
                 status.put(("error", traceback.format_exc()))
         finally:
+            if image_drain_complete is not None and image_drain_state is not None:
+                image_drain_state.value = 1 if image_drain_complete else 0
             if observations is not None:
                 observations.close()
 
@@ -331,7 +347,17 @@ def _worker_main(
 class InferenceWorkerHandle:
     """Parent-only lifecycle and mailbox interface for one CUDA child."""
 
-    def __init__(self, context, manager, process, observations, results, status, stop_event):
+    def __init__(
+        self,
+        context,
+        manager,
+        process,
+        observations,
+        results,
+        status,
+        stop_event,
+        image_drain_state=None,
+    ):
         self._context = context
         self._manager = manager
         self._process = process
@@ -339,6 +365,7 @@ class InferenceWorkerHandle:
         self._results = results
         self._status = status
         self._stop_event = stop_event
+        self._image_drain_state = image_drain_state
         self._ready = False
 
     def submit(self, request):
@@ -383,12 +410,22 @@ class InferenceWorkerHandle:
 
     def close(self):
         self._stop_event.set()
-        self._process.join(timeout=2.0)
+        self._process.join(timeout=_WORKER_SHUTDOWN_TIMEOUT_S)
+        timed_out = self._process.is_alive()
         if self._process.is_alive():
             self._process.terminate()
-            self._process.join(timeout=1.0)
+            self._process.join(timeout=_WORKER_TERMINATE_TIMEOUT_S)
+        image_drain_complete = None
+        if self._image_drain_state is not None:
+            state = int(self._image_drain_state.value)
+            if state >= 0:
+                image_drain_complete = state == 1
         self._observations.close()
         self._manager.shutdown()
+        return InferenceWorkerShutdownStatus(
+            timed_out=timed_out,
+            image_drain_complete=image_drain_complete,
+        )
 
 
 def start_inference_worker(
@@ -401,6 +438,11 @@ def start_inference_worker(
     manager, results, status = create_latest_mailboxes(context)
     observations = SharedObservationMailbox.create(context)
     stop_event = context.Event()
+    image_drain_state = (
+        None
+        if runtime_package_path is None
+        else context.Value("i", 0)
+    )
     process = context.Process(
         target=_worker_main,
         args=(
@@ -411,6 +453,7 @@ def start_inference_worker(
             str(Path(models_dir)),
             fixed_diffusion_noise_seed,
             None if runtime_package_path is None else str(Path(runtime_package_path)),
+            image_drain_state,
         ),
         daemon=True,
         name="smolvla-inference",
@@ -427,5 +470,12 @@ def start_inference_worker(
         manager.shutdown()
         raise
     return InferenceWorkerHandle(
-        context, manager, process, observations, results, status, stop_event
+        context,
+        manager,
+        process,
+        observations,
+        results,
+        status,
+        stop_event,
+        image_drain_state,
     )

@@ -68,6 +68,7 @@ class AutonomyController:
         self.diagnostic_servo_hold = bool(diagnostic_servo_hold)
         self.runtime_package = runtime_package
         self._servo_hold_target = None
+        self._next_request_id = 1
         self.scheduler = ActionChunkScheduler(control_dt_ns=self.control_dt_ns)
         self.state = RunState.INIT
 
@@ -152,7 +153,13 @@ class AutonomyController:
                     self.state = RunState.ARMED
                     start_ns = now_ns
                     self._write(audit, "state", state=self.state.value)
-                request = InferenceRequest(observation=observation, requested_ns=now_ns)
+                request_id = self._next_request_id
+                self._next_request_id += 1
+                request = InferenceRequest(
+                    observation=observation,
+                    requested_ns=now_ns,
+                    request_id=request_id,
+                )
                 self.worker.submit(request)
                 if pending_since_ns is None:
                     pending_since_ns = now_ns
@@ -257,7 +264,7 @@ class AutonomyController:
             self.state = RunState.STOPPED
             if connected:
                 self.backend.disengage()
-            self.worker.close()
+            worker_shutdown_status = self.worker.close()
             if self.runtime_package is None:
                 self.backend.close()
                 if audit_started:
@@ -274,6 +281,16 @@ class AutonomyController:
                             audit, "state", state=self.state.value, reason=reason
                         )
                 finally:
+                    record_worker_shutdown = getattr(
+                        self.runtime_package,
+                        "record_worker_shutdown",
+                        None,
+                    )
+                    if callable(record_worker_shutdown):
+                        try:
+                            record_worker_shutdown(worker_shutdown_status)
+                        except Exception:
+                            pass
                     try:
                         self.runtime_package.close(reason)
                     except Exception:
@@ -457,7 +474,14 @@ class AutonomyController:
     def _hold(self, audit, state):
         """Keep the watchdog alive; holds are never gripper commands."""
         ok = self.backend.hold(state[:6], None)
-        self._write(audit, "hold", gripper_ctrl=None, backend_ok=ok is not False)
+        self._write(
+            audit,
+            "hold",
+            gripper_ctrl=None,
+            backend_ok=ok is not False,
+            measured_q=self._finite_joint_vector(state[:6]),
+            measured_dq=self._optional_current_joint_velocities(),
+        )
         if ok is False:
             raise StopRun("backend_rejected: watchdog keepalive failed")
 
