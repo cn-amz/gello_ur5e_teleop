@@ -95,6 +95,46 @@ def test_inference_result_preserves_request_input_provenance():
     assert result.image_enqueued is True
 
 
+def test_worker_records_the_snapshot_images_with_its_request_id():
+    class Images:
+        def __init__(self):
+            self.calls = []
+
+        def offer(self, request_id, cam1, cam2):
+            self.calls.append((request_id, cam1.copy(), cam2.copy()))
+            return True
+
+    images = Images()
+    request = InferenceRequest(
+        Observation(
+            CameraFrame(np.full((2, 2, 3), 1, np.uint8), 1),
+            CameraFrame(np.full((2, 2, 3), 2, np.uint8), 2),
+            np.zeros(7, np.float32),
+            3,
+        ),
+        requested_ns=4,
+        request_id=55,
+    )
+    assert worker_module._record_inference_images(images, request) is True
+    assert images.calls[0][0] == 55
+    assert images.calls[0][1][0, 0, 0] == 1
+    assert images.calls[0][2][0, 0, 0] == 2
+
+
+def test_worker_skips_image_recording_without_a_runtime_package():
+    request = InferenceRequest(
+        Observation(
+            CameraFrame(np.zeros((2, 2, 3), np.uint8), 1),
+            CameraFrame(np.zeros((2, 2, 3), np.uint8), 2),
+            np.zeros(7, np.float32),
+            3,
+        ),
+        requested_ns=4,
+        request_id=55,
+    )
+    assert worker_module._record_inference_images(None, request) is False
+
+
 def test_worker_handle_surfaces_child_startup_failure():
     handle = start_inference_worker(Path("missing-model-directory"))
     try:
@@ -343,6 +383,7 @@ def test_cuda_worker_end_to_end(models_dir):
         assert result is not None, "CUDA worker produced no result within 15 seconds"
         assert result.chunk.shape == (50, 7)
         assert np.all(np.isfinite(result.chunk))
+        assert result.image_enqueued is False
     finally:
         handle.close()
 
@@ -358,6 +399,8 @@ if __name__ == "__main__":
     test_fixed_diffusion_noise_reuses_one_float32_sample_per_worker()
     test_fresh_diffusion_noise_source_preserves_runtime_default_sampling()
     test_inference_result_preserves_request_input_provenance()
+    test_worker_records_the_snapshot_images_with_its_request_id()
+    test_worker_skips_image_recording_without_a_runtime_package()
     test_worker_handle_surfaces_child_startup_failure()
     test_worker_handle_reports_live_startup_as_pending()
     test_worker_launch_inherits_cuda_libraries_before_spawn()

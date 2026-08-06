@@ -243,6 +243,16 @@ def create_latest_mailboxes(context=None):
     )
 
 
+def _record_inference_images(image_recorder, request):
+    if image_recorder is None:
+        return False
+    return image_recorder.offer(
+        request.request_id,
+        request.observation.cam1.rgb,
+        request.observation.cam2.rgb,
+    )
+
+
 def _worker_main(
     observation_descriptor,
     results,
@@ -250,10 +260,18 @@ def _worker_main(
     stop_event,
     models_dir,
     fixed_diffusion_noise_seed,
+    runtime_package_path,
 ):
     observations = None
+    image_recorder = None
+    failure = None
     try:
         observations = SharedObservationMailbox.attach(observation_descriptor)
+        if runtime_package_path is not None:
+            from .runtime_package import InferenceImageRecorder
+
+            image_recorder = InferenceImageRecorder(Path(runtime_package_path))
+            image_recorder.start()
         from .runtime import SmolVLARuntime
 
         runtime = SmolVLARuntime(models_dir, provider="cuda", verbose=False)
@@ -278,6 +296,7 @@ def _worker_main(
                 request.observation.state,
                 noise=noise_source.for_inference(),
             )
+            image_enqueued = _record_inference_images(image_recorder, request)
             replace_latest(
                 results,
                 InferenceResult(
@@ -291,13 +310,22 @@ def _worker_main(
                     input_state=request.observation.state.copy(),
                     fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
                     request_id=request.request_id,
+                    image_enqueued=image_enqueued,
                 ),
             )
     except BaseException:
-        status.put(("error", traceback.format_exc()))
+        failure = traceback.format_exc()
+        status.put(("error", failure))
     finally:
-        if observations is not None:
-            observations.close()
+        try:
+            if image_recorder is not None:
+                image_recorder.close()
+        except BaseException:
+            if failure is None:
+                status.put(("error", traceback.format_exc()))
+        finally:
+            if observations is not None:
+                observations.close()
 
 
 class InferenceWorkerHandle:
@@ -364,7 +392,9 @@ class InferenceWorkerHandle:
 
 
 def start_inference_worker(
-    models_dir: Path, fixed_diffusion_noise_seed: int | None = None
+    models_dir: Path,
+    fixed_diffusion_noise_seed: int | None = None,
+    runtime_package_path: Path | None = None,
 ):
     """Launch a latest-only CUDA worker without sharing controller objects."""
     context = mp.get_context("spawn")
@@ -380,6 +410,7 @@ def start_inference_worker(
             stop_event,
             str(Path(models_dir)),
             fixed_diffusion_noise_seed,
+            None if runtime_package_path is None else str(Path(runtime_package_path)),
         ),
         daemon=True,
         name="smolvla-inference",
