@@ -178,7 +178,35 @@ python -m smolvla_edge_deploy.edge.autonomy \
 任何异常立刻按 `Ctrl+C`；若有碰撞风险或姿态异常，优先使用实体急停。执行结束后先保存并检查
 `autonomy_runs/run_*/events.jsonl`，再决定是否重复执行。
 
-## 4. 闭环往复诊断（仅由操作员手动短时执行）
+## 4. 记录运行包（仅由操作员现场手动执行）
+
+仅当第 1、2、3 节均已通过，且操作员在现场确认场景、急停和示教器状态后，才可手动启动带记录的
+真机执行。以下命令会真实下发机械臂动作，不得由脚本、定时器或远程会话代为执行：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --models "$SMOLVLA_MODELS" \
+  --execute --confirm-fixed-task \
+  --record-runtime-package
+```
+
+运行包默认写入 `/media/kaly-guo/gello_data/smolvla_diagnostics`。双相机 JPEG 仅在一轮推理完成时
+保存，预计占用约 30–120 MB/min；操作员必须在启动前确认该路径可写且剩余空间充足。停止执行后，
+检查最新运行包的清单、汇总、推理数组和控制数组：
+
+```bash
+export latest=$(ls -dt /media/kaly-guo/gello_data/smolvla_diagnostics/run_* | head -1)
+find "$latest" -maxdepth 2 -type f | sort
+python - <<'PY'
+import json, numpy as np, os
+root = os.environ["latest"]
+print(json.load(open(root + "/summary.json")))
+print(np.load(root + "/inference.npz")["raw_action_chunk"].shape)
+print(np.load(root + "/control.npz")["filtered_joint_target"].shape)
+PY
+```
+
+## 5. 闭环往复诊断（仅由操作员手动短时执行）
 
 仅当第 1、2 节通过后，才可在**相同初始姿态**下逐条运行以下三个短时真机试验。每次开始前确认
 急停可触及；任一异常立即按 `Ctrl+C`，有碰撞风险时优先实体急停。下面的命令不会自动执行，也不应
