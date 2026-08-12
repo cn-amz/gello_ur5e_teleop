@@ -1,0 +1,238 @@
+<mujoco model="ur5e">
+  <!-- The vendor AG95 description expresses every rpy as fixed-axis XYZ.
+       MuJoCo defaults to intrinsic xyz, which mirrors/twists the right finger
+       branch even though both meshes have the correct dimensions. -->
+  <compiler angle="radian" eulerseq="XYZ"
+            meshdir="../../code/mujoco_menagerie/universal_robots_ur5e/assets" autolimits="true"/>
+
+  <option integrator="implicitfast"/>
+
+  <default>
+    <default class="ur5e">
+      <material specular="0.5" shininess="0.25"/>
+      <joint axis="0 1 0" range="-6.28319 6.28319" armature="0.1"/>
+      <general gaintype="fixed" biastype="affine" ctrlrange="-6.2831 6.2831" gainprm="2000" biasprm="0 -2000 -400"
+        forcerange="-150 150"/>
+      <default class="size3">
+        <default class="size3_limited">
+          <joint range="-3.1415 3.1415"/>
+          <general ctrlrange="-3.1415 3.1415"/>
+        </default>
+      </default>
+      <default class="size1">
+        <general gainprm="500" biasprm="0 -500 -100" forcerange="-28 28"/>
+      </default>
+      <default class="visual">
+        <geom type="mesh" contype="0" conaffinity="0" group="2"/>
+      </default>
+      <default class="collision">
+        <geom type="capsule" group="3"/>
+        <default class="eef_collision">
+          <geom type="cylinder"/>
+        </default>
+      </default>
+      <site size="0.001" rgba="0.5 0.5 0.5 0.3" group="4"/>
+    </default>
+  </default>
+
+  <asset>
+    <material class="ur5e" name="black" rgba="0.033 0.033 0.033 1"/>
+    <material class="ur5e" name="jointgray" rgba="0.278 0.278 0.278 1"/>
+    <material class="ur5e" name="linkgray" rgba="0.82 0.82 0.82 1"/>
+    <material class="ur5e" name="urblue" rgba="0.49 0.678 0.8 1"/>
+
+    <mesh file="base_0.obj"/>
+    <mesh file="base_1.obj"/>
+    <mesh file="shoulder_0.obj"/>
+    <mesh file="shoulder_1.obj"/>
+    <mesh file="shoulder_2.obj"/>
+    <mesh file="upperarm_0.obj"/>
+    <mesh file="upperarm_1.obj"/>
+    <mesh file="upperarm_2.obj"/>
+    <mesh file="upperarm_3.obj"/>
+    <mesh file="forearm_0.obj"/>
+    <mesh file="forearm_1.obj"/>
+    <mesh file="forearm_2.obj"/>
+    <mesh file="forearm_3.obj"/>
+    <mesh file="wrist1_0.obj"/>
+    <mesh file="wrist1_1.obj"/>
+    <mesh file="wrist1_2.obj"/>
+    <mesh file="wrist2_0.obj"/>
+    <mesh file="wrist2_1.obj"/>
+    <mesh file="wrist2_2.obj"/>
+    <mesh file="wrist3.obj"/>
+
+    <!-- AG95 visual/collision assets are vendored from
+         ian-chuang/dh_ag95_gripper_ros2, Apache-2.0.  See
+         models/ag95_vendor/LICENSE.apache-2.0. -->
+    <mesh name="ag95_vendor_base_visual" file="../models/ag95_vendor/visual/base_link.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_body_visual" file="../models/ag95_vendor/visual/gripper_body.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_outer_visual" file="../models/ag95_vendor/visual/outer_knuckle.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_inner_visual" file="../models/ag95_vendor/visual/inner_knuckle.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_finger_visual" file="../models/ag95_vendor/visual/finger.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_pad_visual" file="../models/ag95_vendor/visual/finger_pad.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_base_collision" file="../models/ag95_vendor/collision/base_link.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_body_collision" file="../models/ag95_vendor/collision/gripper_body.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_outer_collision" file="../models/ag95_vendor/collision/outer_knuckle.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_inner_collision" file="../models/ag95_vendor/collision/inner_knuckle.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_finger_collision" file="../models/ag95_vendor/collision/finger.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_pad_collision" file="../models/ag95_vendor/collision/finger_pad.stl" scale="0.001 0.001 0.001"/>
+  </asset>
+
+  <worldbody>
+    <light name="spotlight" mode="targetbodycom" target="wrist_2_link" pos="0 -1 2"/>
+    <body name="base" quat="0 0 0 -1" childclass="ur5e">
+      <inertial mass="4.0" pos="0 0 0" diaginertia="0.00443333156 0.00443333156 0.0072"/>
+      <geom mesh="base_0" material="black" class="visual"/>
+      <geom mesh="base_1" material="jointgray" class="visual"/>
+      <body name="shoulder_link" pos="0 0 0.163">
+        <inertial mass="3.7" pos="0 0 0" diaginertia="0.0102675 0.0102675 0.00666"/>
+        <joint name="shoulder_pan_joint" class="size3" axis="0 0 1"/>
+        <geom mesh="shoulder_0" material="urblue" class="visual"/>
+        <geom mesh="shoulder_1" material="black" class="visual"/>
+        <geom mesh="shoulder_2" material="jointgray" class="visual"/>
+        <geom class="collision" size="0.06 0.06" pos="0 0 -0.04"/>
+        <body name="upper_arm_link" pos="0 0.138 0" quat="1 0 1 0">
+          <inertial mass="8.393" pos="0 0 0.2125" diaginertia="0.133886 0.133886 0.0151074"/>
+          <joint name="shoulder_lift_joint" class="size3"/>
+          <geom mesh="upperarm_0" material="linkgray" class="visual"/>
+          <geom mesh="upperarm_1" material="black" class="visual"/>
+          <geom mesh="upperarm_2" material="jointgray" class="visual"/>
+          <geom mesh="upperarm_3" material="urblue" class="visual"/>
+          <geom class="collision" pos="0 -0.04 0" quat="1 1 0 0" size="0.06 0.06"/>
+          <geom class="collision" size="0.05 0.2" pos="0 0 0.2"/>
+          <body name="forearm_link" pos="0 -0.131 0.425">
+            <inertial mass="2.275" pos="0 0 0.196" diaginertia="0.0311796 0.0311796 0.004095"/>
+            <joint name="elbow_joint" class="size3_limited"/>
+            <geom mesh="forearm_0" material="urblue" class="visual"/>
+            <geom mesh="forearm_1" material="linkgray" class="visual"/>
+            <geom mesh="forearm_2" material="black" class="visual"/>
+            <geom mesh="forearm_3" material="jointgray" class="visual"/>
+            <geom class="collision" pos="0 0.08 0" quat="1 1 0 0" size="0.055 0.06"/>
+            <geom class="collision" size="0.038 0.19" pos="0 0 0.2"/>
+            <body name="wrist_1_link" pos="0 0 0.392" quat="1 0 1 0">
+              <inertial mass="1.219" pos="0 0.127 0" diaginertia="0.0025599 0.0025599 0.0021942"/>
+              <joint name="wrist_1_joint" class="size1"/>
+              <geom mesh="wrist1_0" material="black" class="visual"/>
+              <geom mesh="wrist1_1" material="urblue" class="visual"/>
+              <geom mesh="wrist1_2" material="jointgray" class="visual"/>
+              <geom class="collision" pos="0 0.05 0" quat="1 1 0 0" size="0.04 0.07"/>
+              <body name="wrist_2_link" pos="0 0.127 0">
+                <inertial mass="1.219" pos="0 0 0.1" diaginertia="0.0025599 0.0025599 0.0021942"/>
+                <joint name="wrist_2_joint" axis="0 0 1" class="size1"/>
+                <geom mesh="wrist2_0" material="black" class="visual"/>
+                <geom mesh="wrist2_1" material="urblue" class="visual"/>
+                <geom mesh="wrist2_2" material="jointgray" class="visual"/>
+                <geom class="collision" size="0.04 0.06" pos="0 0 0.04"/>
+                <geom class="collision" pos="0 0.02 0.1" quat="1 1 0 0" size="0.04 0.04"/>
+                <body name="wrist_3_link" pos="0 0 0.1">
+                  <inertial mass="0.1889" pos="0 0.0771683 0" quat="1 0 0 1"
+                    diaginertia="0.000132134 9.90863e-05 9.90863e-05"/>
+                  <joint name="wrist_3_joint" class="size1"/>
+                  <geom material="linkgray" mesh="wrist3" class="visual"/>
+                  <geom class="eef_collision" pos="0 0.08 0" quat="1 1 0 0" size="0.04 0.02"/>
+                  <site name="attachment_site" pos="0 0.1 0" quat="-1 1 0 0"/>
+                  <!-- AG95 is a fixed child of wrist_3_link at compile time.
+                       Its origin equals attachment_site; do not re-parent it
+                       at runtime.  Joint data and collision meshes are from
+                       the Apache-2.0 AG95 URDF source noted above. -->
+                  <body name="ag95_base_link" pos="0 0.1 0" quat="-1 1 0 0">
+                    <geom name="ag95_base_visual" mesh="ag95_vendor_base_visual" rgba="0.79 0.82 0.93 1" contype="0" conaffinity="0" group="2"/>
+                    <geom name="ag95_base_collision" mesh="ag95_vendor_base_collision" contype="2" conaffinity="1" group="3"/>
+                    <body name="ag95_body" pos="-0.0405 -0.0143 0.0147">
+                      <geom name="ag95_body_visual" mesh="ag95_vendor_body_visual" pos="0.0405 0.0143 -0.0147" rgba="0.10 0.10 0.10 1" contype="0" conaffinity="0" group="2"/>
+                      <geom name="ag95_body_collision" mesh="ag95_vendor_body_collision" pos="0.0405 0.0143 -0.0147" contype="2" conaffinity="1" group="3"/>
+                      <body name="ag95_left_outer_knuckle" pos="0.077173 0.00555 0.083636" euler="0 -0.780006 0">
+                        <inertial mass="0.0589066" pos="0.0276785 0.00875 0" diaginertia="1e-6 1.7e-5 1.7e-5"/>
+                        <joint name="ag95_left_outer_knuckle_joint" type="hinge" axis="0 -1 0" range="0 0.93" damping="0.08"/>
+                        <geom name="ag95_left_outer_visual" mesh="ag95_vendor_outer_visual" pos="-0.036673 0.00875 -0.098336" rgba="0.10 0.10 0.10 1" contype="0" conaffinity="0" group="2"/>
+                        <geom name="ag95_left_outer_collision" mesh="ag95_vendor_outer_collision" pos="-0.036673 0.00875 -0.098336" contype="2" conaffinity="1" group="3"/>
+                        <body name="ag95_left_finger" pos="0.055 0 0" euler="0 0.780006 0">
+                          <inertial mass="0.0353041" pos="-0.0137632 0.00875 0.00731545" diaginertia="2e-6 4e-6 3e-6"/>
+                          <joint name="ag95_left_finger_joint" type="hinge" axis="0 1 0" range="-0.01 0.94" damping="0.08"/>
+                          <geom name="ag95_left_finger_visual" mesh="ag95_vendor_finger_visual" pos="-0.091673 0.00875 -0.098336" rgba="0.10 0.10 0.10 1" contype="0" conaffinity="0" group="2"/>
+                          <geom name="ag95_left_finger_collision" mesh="ag95_vendor_finger_collision" pos="-0.091673 0.00875 -0.098336" contype="2" conaffinity="1" group="3"/>
+                          <body name="ag95_left_finger_pad" pos="-0.021173 0.00875 0.022224">
+                            <inertial mass="0.0478237" pos="-0.00226954 0 0.00779074" diaginertia="5e-6 4e-6 2e-6"/>
+                            <geom name="ag95_left_pad_visual" mesh="ag95_vendor_pad_visual" pos="-0.0705 0 -0.12056" rgba="0.79 0.82 0.93 1" contype="0" conaffinity="0" group="2"/>
+                            <geom name="ag95_left_pad_collision" mesh="ag95_vendor_pad_collision" pos="-0.0705 0 -0.12056" friction="1.5 0.01 0.001" contype="2" conaffinity="1" group="3"/>
+                            <!-- Centre of the vendor collision pad: this site follows
+                                 the real moving contact surface, not a hand-written
+                                 point on the fixed gripper base. -->
+                            <site name="ag95_left_tip" pos="-0.0012464 0 0.00743378"
+                                  type="sphere" size="0.005" rgba="1 0.8 0 1" group="5"/>
+                          </body>
+                        </body>
+                      </body>
+                      <body name="ag95_left_inner_knuckle" pos="0.0565 -0.0111 0.09116" euler="0 0.790790 0">
+                        <inertial mass="0.0711667" pos="-0.00177335 0.0254 0.02895" diaginertia="3.7e-5 1.7e-5 2.1e-5"/>
+                        <joint name="ag95_left_inner_knuckle_joint" type="hinge" axis="0 -1 0" range="-0.01 0.94" damping="0.08"/>
+                        <geom name="ag95_left_inner_visual" mesh="ag95_vendor_inner_visual" pos="-0.016 0.0254 -0.10586" rgba="0.10 0.10 0.10 1" contype="0" conaffinity="0" group="2"/>
+                        <geom name="ag95_left_inner_collision" mesh="ag95_vendor_inner_collision" pos="-0.016 0.0254 -0.10586" contype="2" conaffinity="1" group="3"/>
+                      </body>
+                      <body name="ag95_right_outer_knuckle" pos="0.003827 0.02305 0.083636" euler="0 -0.780006 3.141593">
+                        <inertial mass="0.0589066" pos="0.0276785 0.00875 0" diaginertia="1e-6 1.7e-5 1.7e-5"/>
+                        <joint name="ag95_right_outer_knuckle_joint" type="hinge" axis="0 -1 0" range="-0.01 0.94" damping="0.08"/>
+                        <geom name="ag95_right_outer_visual" mesh="ag95_vendor_outer_visual" pos="-0.036673 0.00875 -0.098336" rgba="0.10 0.10 0.10 1" contype="0" conaffinity="0" group="2"/>
+                        <geom name="ag95_right_outer_collision" mesh="ag95_vendor_outer_collision" pos="-0.036673 0.00875 -0.098336" contype="2" conaffinity="1" group="3"/>
+                        <body name="ag95_right_finger" pos="0.055 0 0" euler="0 0.780006 0">
+                          <inertial mass="0.0353041" pos="-0.0137632 0.00875 0.00731545" diaginertia="2e-6 4e-6 3e-6"/>
+                          <joint name="ag95_right_finger_joint" type="hinge" axis="0 1 0" range="-0.01 0.94" damping="0.08"/>
+                          <geom name="ag95_right_finger_visual" mesh="ag95_vendor_finger_visual" pos="-0.091673 0.00875 -0.098336" rgba="0.10 0.10 0.10 1" contype="0" conaffinity="0" group="2"/>
+                          <geom name="ag95_right_finger_collision" mesh="ag95_vendor_finger_collision" pos="-0.091673 0.00875 -0.098336" contype="2" conaffinity="1" group="3"/>
+                          <body name="ag95_right_finger_pad" pos="-0.021173 0.00875 0.022224">
+                            <inertial mass="0.0478237" pos="-0.00226954 0 0.00779074" diaginertia="5e-6 4e-6 2e-6"/>
+                            <geom name="ag95_right_pad_visual" mesh="ag95_vendor_pad_visual" pos="-0.0705 0 -0.12056" rgba="0.79 0.82 0.93 1" contype="0" conaffinity="0" group="2"/>
+                            <geom name="ag95_right_pad_collision" mesh="ag95_vendor_pad_collision" pos="-0.0705 0 -0.12056" friction="1.5 0.01 0.001" contype="2" conaffinity="1" group="3"/>
+                            <site name="ag95_right_tip" pos="-0.0012464 0 0.00743378"
+                                  type="sphere" size="0.005" rgba="1 0.8 0 1" group="5"/>
+                          </body>
+                        </body>
+                      </body>
+                      <body name="ag95_right_inner_knuckle" pos="0.0245 0.0397 0.09116" euler="0 0.790790 -3.141593">
+                        <inertial mass="0.0711667" pos="-0.00177335 0.0254 0.02895" diaginertia="3.7e-5 1.7e-5 2.1e-5"/>
+                        <joint name="ag95_right_inner_knuckle_joint" type="hinge" axis="0 -1 0" range="-0.01 0.94" damping="0.08"/>
+                        <geom name="ag95_right_inner_visual" mesh="ag95_vendor_inner_visual" pos="-0.016 0.0254 -0.10586" rgba="0.10 0.10 0.10 1" contype="0" conaffinity="0" group="2"/>
+                        <geom name="ag95_right_inner_collision" mesh="ag95_vendor_inner_collision" pos="-0.016 0.0254 -0.10586" contype="2" conaffinity="1" group="3"/>
+                      </body>
+                    </body>
+                    <!-- The runtime synchronises these compatibility sites to the
+                         midpoint of ag95_left/right_tip after each physics step. -->
+                    <site name="ag95_pinch" pos="0 0 0.16667" type="sphere" size="0.007" rgba="1 0 1 1" group="5"/>
+                    <site name="gripper_pinch" pos="0 0 0.16667" type="sphere" size="0.007" rgba="1 0 1 1" group="5"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <general class="size3" name="shoulder_pan" joint="shoulder_pan_joint"/>
+    <general class="size3" name="shoulder_lift" joint="shoulder_lift_joint"/>
+    <general class="size3_limited" name="elbow" joint="elbow_joint"/>
+    <general class="size1" name="wrist_1" joint="wrist_1_joint"/>
+    <general class="size1" name="wrist_2" joint="wrist_2_joint"/>
+    <general class="size1" name="wrist_3" joint="wrist_3_joint"/>
+    <!-- AG95 source URDF uses a 0--0.93 rad outer-knuckle command.  Preserve
+         the project-wide 0=open, 255=closed control API. -->
+    <general name="gripper_fingers" joint="ag95_left_outer_knuckle_joint" ctrlrange="0 255"
+      gaintype="fixed" biastype="affine" forcerange="-50 50"
+      gainprm="0.182352941176 0 0" biasprm="0 -50 -10"/>
+  </actuator>
+
+  <equality>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_right_outer_knuckle_joint" polycoef="0 1 0 0 0"/>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_left_finger_joint" polycoef="0 1 0 0 0"/>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_right_finger_joint" polycoef="0 1 0 0 0"/>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_left_inner_knuckle_joint" polycoef="0 1 0 0 0"/>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_right_inner_knuckle_joint" polycoef="0 1 0 0 0"/>
+  </equality>
+
+  <keyframe>
+    <key name="home" qpos="-1.5708 -1.5708 1.5708 -1.5708 -1.5708 0" ctrl="-1.5708 -1.5708 1.5708 -1.5708 -1.5708 0"/>
+  </keyframe>
+</mujoco>

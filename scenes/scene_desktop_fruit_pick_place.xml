@@ -4,11 +4,8 @@
 
   <!-- This is the planning/RL scene.  Keep scene_ur5e_gripper.xml robot-only:
        real-hardware FK and TCP safety checks depend on it. -->
-  <include file="../../code/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"/>
-  <!-- ur5e.xml sets meshdir="assets" inside its include.  Reset it before
-       AG95, whose mesh paths are relative to gello_teleop/models/. -->
-  <compiler meshdir="../models"/>
-  <include file="../models/ag95.xml"/>
+  <!-- Project-local UR5e + compile-time fixed AG95 physical chain. -->
+  <include file="ur5e_ag95_physical.xml"/>
   <!-- D435i OBJ files are supplied through this repository's assets symlink. -->
   <compiler meshdir="../assets"/>
   <include file="../models/realsense_d435i.xml"/>

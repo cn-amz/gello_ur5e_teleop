@@ -34,12 +34,47 @@ from planning.sim_graspnet_perception import (
 )
 OPEN_GRIPPER_ACTION = -1.0  # Cartesian-delta action convention: -1=open.
 CLOSED_GRIPPER_ACTION = 1.0
-# GraspNet columns are [approach, finger-opening, height].  AG95 local axes
-# are [jaw-closing, height, tool-forward], so this maps AG95 axes into the
-# GraspNet frame. The identity wrist_3_link -> ag95_base_link mount is defined
-# in teleop/ag95_geometry.py and is simulation-only.
+# GraspNet columns are [approach, finger-opening, height].  The vendor AG95
+# base uses [jaw-closing, height, tool-forward], so this maps AG95 axes into
+# the GraspNet frame.  The pinch centre itself is obtained at runtime from the
+# two physical pad collision centres, not from a fixed XML offset.
 GRASPNET_R_AG95 = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 DEFAULT_VIEWER_CANDIDATE_PATH = Path("/tmp/gello_graspnet_sim/pregrasp_candidates_world.npy")
+
+
+def physical_pinch_position(env: PickPlaceEnv) -> np.ndarray:
+    """Return the physical AG95 pinch midpoint with a tiny test-double fallback."""
+    getter = getattr(env, "gripper_pinch_position", None)
+    if getter is not None:
+        return np.asarray(getter(), dtype=np.float64)
+    return np.asarray(env.data.site("gripper_pinch").xpos, dtype=np.float64)
+
+
+def physical_tool_rotation(env: PickPlaceEnv) -> np.ndarray:
+    """Return the current physical AG95 tool basis with a test-double fallback."""
+    getter = getattr(env, "gripper_tool_rotation", None)
+    if getter is not None:
+        return np.asarray(getter(), dtype=np.float64)
+    return np.asarray(env.data.site("attachment_site").xmat, dtype=np.float64).reshape(3, 3)
+
+
+def physical_pinch_offset_in_attachment(env: PickPlaceEnv) -> np.ndarray:
+    """Return current physical pinch offset in attachment axes for position IK."""
+    getter = getattr(env, "gripper_pinch_offset_in_attachment", None)
+    if getter is not None:
+        return np.asarray(getter(), dtype=np.float64)
+    attachment_position = env.data.site("attachment_site").xpos
+    attachment_rotation = env.data.site("attachment_site").xmat.reshape(3, 3)
+    return attachment_rotation.T @ (physical_pinch_position(env) - attachment_position)
+
+
+def physical_tool_frame_in_attachment(env: PickPlaceEnv) -> np.ndarray:
+    """Return the current physical tool basis expressed in attachment axes."""
+    getter = getattr(env, "gripper_tool_frame_in_attachment", None)
+    if getter is not None:
+        return np.asarray(getter(), dtype=np.float64)
+    attachment_rotation = env.data.site("attachment_site").xmat.reshape(3, 3)
+    return attachment_rotation.T @ physical_tool_rotation(env)
 
 
 def pace_viewer(env: PickPlaceEnv, viewer, *, playback_rate: float, simulated_seconds: float) -> None:
@@ -116,11 +151,7 @@ def attachment_target_from_pinch_target(
     target_attachment_rotation: np.ndarray,
 ) -> np.ndarray:
     """Return the attachment-site position needed for a rotated AG95 pinch target."""
-    attachment_position = env.data.site("attachment_site").xpos
-    attachment_rotation = env.data.site("attachment_site").xmat.reshape(3, 3)
-    attachment_to_pinch_local = attachment_rotation.T @ (
-        env.data.site("gripper_pinch").xpos - attachment_position
-    )
+    attachment_to_pinch_local = physical_pinch_offset_in_attachment(env)
     return np.asarray(target_pinch_world, dtype=np.float64) - (
         np.asarray(target_attachment_rotation, dtype=np.float64) @ attachment_to_pinch_local
     )
@@ -154,7 +185,7 @@ def rank_candidates_by_quality_and_motion(
         return candidates, np.empty((0, 4), dtype=np.float32)
 
     current_position = env.data.site("attachment_site").xpos.copy()
-    current_rotation = env.data.site("attachment_site").xmat.reshape(3, 3).copy()
+    current_rotation = physical_tool_rotation(env)
     raw_quality = candidates[:, 0].astype(np.float64)
     quality_span = float(raw_quality.max() - raw_quality.min())
     normalized_quality = (
@@ -260,9 +291,6 @@ def trajectory_collision_guard(env: PickPlaceEnv, *, allow_ag95_banana_contact: 
         "wrist_1_link",
         "wrist_2_link",
         "wrist_3_link",
-        "ag95_base_link",
-        "ag95_right_finger",
-        "ag95_left_finger",
     }
     for contact_index in range(env.data.ncon):
         contact = env.data.contact[contact_index]
@@ -272,9 +300,11 @@ def trajectory_collision_guard(env: PickPlaceEnv, *, allow_ag95_banana_contact: 
         second_body = env.model.geom_bodyid[contact.geom2]
         first_name = mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_BODY, first_body) or "world"
         second_name = mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_BODY, second_body) or "world"
-        if first_name in guarded_robot_bodies and second_name in {"table", "bin"}:
+        first_is_guarded_robot = first_name in guarded_robot_bodies or first_name.startswith("ag95_")
+        second_is_guarded_robot = second_name in guarded_robot_bodies or second_name.startswith("ag95_")
+        if first_is_guarded_robot and second_name in {"table", "bin"}:
             return f"robot body {first_name} contacted {second_name}"
-        if second_name in guarded_robot_bodies and first_name in {"table", "bin"}:
+        if second_is_guarded_robot and first_name in {"table", "bin"}:
             return f"robot body {second_name} contacted {first_name}"
         if first_name in guarded_robot_bodies and second_name.startswith("ag95_"):
             return f"robot body {first_name} self-contacted {second_name}"
@@ -322,7 +352,8 @@ def _move_gripper_to_pinch_target(
     if target_attachment_rotation is None:
         target_rotation = None
         target_attachment = np.asarray(target_pinch_world, dtype=np.float64) - (
-            env.data.site("gripper_pinch").xpos - env.data.site("attachment_site").xpos
+            env.data.site("attachment_site").xmat.reshape(3, 3)
+            @ physical_pinch_offset_in_attachment(env)
         )
     else:
         target_rotation = np.asarray(target_attachment_rotation, dtype=np.float64)
@@ -332,11 +363,22 @@ def _move_gripper_to_pinch_target(
             env, target_pinch_world, target_rotation
         )
     for _ in range(max_steps):
+        # The pad midpoint follows the four-bar linkage while the AG95 is
+        # opening/closing.  Re-evaluate its offset at every control step.
+        if target_rotation is None:
+            target_attachment = np.asarray(target_pinch_world, dtype=np.float64) - (
+                env.data.site("attachment_site").xmat.reshape(3, 3)
+                @ physical_pinch_offset_in_attachment(env)
+            )
+        else:
+            target_attachment = np.asarray(target_pinch_world, dtype=np.float64) - (
+                target_rotation @ physical_pinch_offset_in_attachment(env)
+            )
         error = target_attachment - env._get_ee_pos()
         distance = float(np.linalg.norm(error))
         orientation_error = 0.0
         if target_rotation is not None:
-            current_rotation = env.data.site("attachment_site").xmat.reshape(3, 3)
+            current_rotation = physical_tool_rotation(env)
             orientation_error = float(np.linalg.norm(_rotation_vector_from_matrix(target_rotation @ current_rotation.T)))
         if distance <= tolerance_m and orientation_error <= 0.06:
             return True, distance
@@ -345,7 +387,14 @@ def _move_gripper_to_pinch_target(
             _, _, _, _, info = env.step(np.array([*delta, gripper_action], dtype=np.float32))
             applied_ctrl = info["gripper_cmd"]
         else:
-            rotation_delta = _rotation_vector_from_matrix(target_rotation @ current_rotation.T)
+            # Express the desired physical-tool orientation as the equivalent
+            # rigid attachment orientation for the UR5e Jacobian.
+            attachment_rotation = env.data.site("attachment_site").xmat.reshape(3, 3)
+            tool_from_attachment = physical_tool_frame_in_attachment(env)
+            target_attachment_rotation = target_rotation @ tool_from_attachment.T
+            rotation_delta = _rotation_vector_from_matrix(
+                target_attachment_rotation @ attachment_rotation.T
+            )
             dq = env._ik_delta_ee(delta, rotation_delta)
             q_start = np.array([env.data.qpos[addr] for addr in env.arm_qpos_addrs])
             for step_i in range(env.steps_per_policy):
@@ -359,10 +408,11 @@ def _move_gripper_to_pinch_target(
                 if attached_object is not None:
                     qpos_address, pinch_offset = attached_object
                     env.data.qpos[qpos_address:qpos_address + 3] = (
-                        env.data.site("gripper_pinch").xpos + pinch_offset
+                        physical_pinch_position(env) + pinch_offset
                     )
                     env.data.qvel[qpos_address:qpos_address + 6] = 0.0
                 mujoco.mj_step(env.model, env.data)
+                env.sync_ag95_reference_sites()
             env.steps += 1
             applied_ctrl = env.data.ctrl[env.gripper_actuator_id]
         if applied_ctrl != expected_gripper_ctrl:
@@ -436,6 +486,13 @@ def close_gripper_and_hold(
             playback_rate=playback_rate,
             simulated_seconds=env.steps_per_policy * env.model.opt.timestep,
         )
+    # The input command is position-like, but a four-bar linkage needs a
+    # bounded settling interval before a contact/lift result is meaningful.
+    env.settle_ag95_gripper(255.0, steps=150)
+    if collision_guard is not None:
+        collision = collision_guard(env)
+        if collision is not None:
+            raise TrajectoryCollisionError(collision)
 
 
 def move_closed_gripper_to_lift(
@@ -614,7 +671,7 @@ def run(args: argparse.Namespace) -> None:
                 playback_rate=args.playback_rate,
             )
             banana_after_lift = env.data.qpos[banana_addr:banana_addr + 3].copy()
-            pinch_after_lift = env.data.site("gripper_pinch").xpos.copy()
+            pinch_after_lift = physical_pinch_position(env)
             banana_near_pinch = np.linalg.norm(banana_after_lift - pinch_after_lift) <= args.grasp_distance
             banana_lifted = banana_after_lift[2] >= banana_before_close[2] + args.min_lift_distance
             grasp_success = lifted and banana_near_pinch and banana_lifted

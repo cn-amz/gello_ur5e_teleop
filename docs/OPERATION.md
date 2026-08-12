@@ -89,14 +89,22 @@ MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp \
 python -m planning.sim_graspnet_top5_review --viewer --hold-seconds 3
 ```
 
-完整仿真链路（抓取、抬起、放置白盒、释放）当前仅开放运动学附着验证模式：
+完整仿真链路使用 MuJoCo 真实接触，不会把香蕉运动学附着到夹爪：
 
 ```bash
-python -m planning.sim_graspnet_pick_place --kinematic-attachment --viewer
+MUJOCO_GL=egl python -m planning.sim_graspnet_pick_place --viewer
 ```
 
 可视化默认以半速播放、每次末端最多移动 1 cm。想更慢观察可附加
 `--playback-rate 0.25 --cartesian-step-m 0.005`；`--playback-rate 1.0` 为实时。
+
+在尝试抓取前，可先独立目视确认水果规划场景中的物理 AG95：
+
+```bash
+python -m planning.inspect_ag95_physical --hold-seconds 2
+```
+
+黄色点是同源 collision mesh 的左右指垫中心，紫色点是实时中点 TCP。这个检查不连接任何真机设备。
 
 ### AG95 几何安装检查
 

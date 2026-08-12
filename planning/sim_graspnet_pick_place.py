@@ -1,10 +1,9 @@
 """Execute a GraspNet-selected banana-to-white-box cycle in MuJoCo only.
 
 The candidate, open-tool and closed-tool collision gates remain mandatory.
-Until AG95 physical grasp calibration passes, execution requires the explicit
-``--kinematic-attachment`` flag: it validates perception, collision-safe
-motion, lift, transport, release and box success without claiming contact grasp
-success. No RTDE, GELLO or real hardware is imported.
+This script transports a banana only after a real MuJoCo contact close-and-lift
+has been observed; it never writes the banana pose into the gripper frame. No
+RTDE, GELLO or real hardware is imported.
 """
 
 from __future__ import annotations
@@ -36,14 +35,6 @@ from planning.sim_graspnet_pregrasp import (
 
 
 DEFAULT_VIEWER_PLAN_PATH = Path("/tmp/gello_graspnet_sim/pick_place_candidates_world.npz")
-
-
-def attach_banana_to_pinch(env: PickPlaceEnv) -> tuple[int, np.ndarray]:
-    """Attach solely for the labelled kinematic-validation mode."""
-    address = env.object_qpos_addrs["banana"]
-    banana_position = env.data.qpos[address:address + 3].copy()
-    pinch_position = env.data.site("gripper_pinch").xpos.copy()
-    return address, banana_position - pinch_position
 
 
 def settle_after_release(env: PickPlaceEnv, steps: int, viewer=None, playback_rate: float = 0.0) -> None:
@@ -78,7 +69,7 @@ def banana_in_white_box(env: PickPlaceEnv) -> bool:
 
 
 def execute_candidate(env: PickPlaceEnv, candidate: np.ndarray, args: argparse.Namespace, viewer=None) -> bool:
-    """Run one collision-gated candidate through pregrasp, lift, place and release."""
+    """Run one collision-gated candidate through physical grasp, lift and release."""
     rotation = ag95_orientation_from_graspnet(candidate)
     pregrasp = candidate_oriented_pregrasp_target(candidate, args.approach_height)
     reached, _ = move_open_gripper_to_pregrasp(
@@ -97,17 +88,35 @@ def execute_candidate(env: PickPlaceEnv, candidate: np.ndarray, args: argparse.N
         env, hold_steps=args.close_hold_steps, collision_guard=closed_tool_collision_guard, viewer=viewer,
         playback_rate=args.playback_rate,
     )
-    attached = attach_banana_to_pinch(env)
+    banana_address = env.object_qpos_addrs["banana"]
+    banana_before_lift = env.data.qpos[banana_address:banana_address + 3].copy()
     lift = candidate[13:16].copy()
     lift[2] = max(lift[2] + args.lift_height, args.transit_height)
     lifted, _ = move_closed_gripper_to_lift(
         env, lift, max_steps=args.max_move_steps, tolerance_m=args.position_tolerance,
         target_attachment_rotation=rotation, collision_guard=closed_tool_collision_guard,
-        attached_object=attached, viewer=viewer,
+        viewer=viewer,
         max_cartesian_step_m=args.cartesian_step_m, playback_rate=args.playback_rate,
     )
     if not lifted:
         return False
+    banana_after_lift = env.data.qpos[banana_address:banana_address + 3].copy()
+    banana_near_pinch = np.linalg.norm(
+        banana_after_lift - env.gripper_pinch_position()
+    ) <= args.grasp_distance
+    banana_lifted = banana_after_lift[2] >= banana_before_lift[2] + args.min_lift_distance
+    if not (banana_near_pinch and banana_lifted):
+        print(
+            "physical_grasp=FAILED; no transport or placement will be attempted; "
+            f"banana_lift={banana_after_lift[2] - banana_before_lift[2]:.4f}m; "
+            f"banana_to_pinch={np.linalg.norm(banana_after_lift - env.gripper_pinch_position()):.4f}m"
+        )
+        return False
+    print(
+        "physical_grasp=REACHED; "
+        f"banana_lift={banana_after_lift[2] - banana_before_lift[2]:.4f}m; "
+        f"banana_to_pinch={np.linalg.norm(banana_after_lift - env.gripper_pinch_position()):.4f}m"
+    )
     # Two high waypoints avoid a low, straight sweep through the white box.
     source_high = lift.copy()
     box_high = np.array([TARGET_BIN_CENTER_XY[0], TARGET_BIN_CENTER_XY[1], args.transit_height])
@@ -115,7 +124,7 @@ def execute_candidate(env: PickPlaceEnv, candidate: np.ndarray, args: argparse.N
         moved, _ = move_closed_gripper_to_lift(
             env, target, max_steps=args.max_move_steps, tolerance_m=args.position_tolerance,
             target_attachment_rotation=rotation, collision_guard=closed_tool_collision_guard,
-            attached_object=attached, viewer=viewer,
+            viewer=viewer,
             max_cartesian_step_m=args.cartesian_step_m, playback_rate=args.playback_rate,
         )
         if not moved:
@@ -124,7 +133,7 @@ def execute_candidate(env: PickPlaceEnv, candidate: np.ndarray, args: argparse.N
     positioned, _ = move_closed_gripper_to_lift(
         env, release_pinch, max_steps=args.max_move_steps, tolerance_m=args.position_tolerance,
         target_attachment_rotation=rotation, collision_guard=closed_tool_collision_guard,
-        attached_object=attached, viewer=viewer,
+        viewer=viewer,
         max_cartesian_step_m=args.cartesian_step_m, playback_rate=args.playback_rate,
     )
     if not positioned:
@@ -176,8 +185,6 @@ def _relaunch_viewer_after_egl_perception(args: argparse.Namespace) -> None:
 
 
 def run(args: argparse.Namespace) -> None:
-    if not args.kinematic_attachment:
-        raise ValueError("requires --kinematic-attachment until AG95 physical grasp calibration passes")
     if args.viewer and args.viewer_plan_file is None:
         _relaunch_viewer_after_egl_perception(args)
         raise AssertionError("os.execvpe should not return")
@@ -203,10 +210,10 @@ def run(args: argparse.Namespace) -> None:
             viewer = mujoco.viewer.launch_passive(env.model, env.data, show_left_ui=False, show_right_ui=False)
         for rank, candidate in enumerate(candidates[:args.max_attempts], start=1):
             env.reset(seed=args.seed)
-            print(f"attempt={rank}; score={candidate[0]:.4f}; utility={metrics[rank - 1, 0]:.3f}; mode=KINEMATIC_ATTACHMENT")
+            print(f"attempt={rank}; score={candidate[0]:.4f}; utility={metrics[rank - 1, 0]:.3f}; mode=PHYSICAL_CONTACT")
             try:
                 if execute_candidate(env, candidate, args, viewer):
-                    print(f"pick_place=SUCCESS; attempt={rank}; mode=KINEMATIC_ATTACHMENT")
+                    print(f"pick_place=SUCCESS; attempt={rank}; mode=PHYSICAL_CONTACT")
                     viewer_execution_completed = True
                     return
             except TrajectoryCollisionError as exc:
@@ -225,7 +232,6 @@ def run(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kinematic-attachment", action="store_true")
     parser.add_argument("--viewer", action="store_true")
     parser.add_argument("--viewer-plan-file", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, default=0)
@@ -253,6 +259,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--position-tolerance", type=float, default=0.015)
     parser.add_argument("--close-hold-steps", type=int, default=25)
+    parser.add_argument("--min-lift-distance", type=float, default=0.02)
+    parser.add_argument("--grasp-distance", type=float, default=0.08)
     parser.add_argument("--settle-steps", type=int, default=300)
     return parser.parse_args()
 

@@ -175,13 +175,23 @@ AG95 提前碰香蕉，都会输出 `REJECTED trajectory_collision=...` 并由�
 
 ## 仿真完整抓取、抬起与放置
 
-完整链路为：安全候选 → 定向预抓取 → 下探 → 闭合 → 抬起 → 高空转运 → 白盒内释放 → 垂直撤回。
-当前 AG95 与 GraspNet 通用夹爪的物理接触偏置尚未标定成功，因此**必须显式**使用运动学附着验证
-模式。它验证感知、候选排序、碰撞门、轨迹、白盒放置和释放闭环，但不代表真实接触抓取已成功：
+完整链路为：安全候选 → 定向预抓取 → 下探 → 闭合 → 真实接触抬起 → 高空转运 → 白盒内释放 → 垂直撤回。
+水果场景使用 AG95 开源描述包的编译期固定运动学链和同源 collision mesh；详见
+`models/ag95_vendor/LICENSE.apache-2.0`。脚本不会运动学附着香蕉：只有闭合后香蕉真实上升至少
+2 cm、且仍接近 `gripper_pinch` 才会进入转运。未完成 AG95—GraspNet 位姿/夹口标定时，这通常会
+输出 `physical_grasp=FAILED` 并安全停止，而不是宣称抓取或放置成功。
+
+`gripper_pinch` 不再是写死在夹爪基座上的点，而是每个物理步都由左右 AG95 指垫 collision mesh
+中心计算出的中点；候选姿态也以该真实工具坐标系对齐。可先单独检查左右指垫是否张开、半闭、闭合：
 
 ```bash
-python -m planning.sim_graspnet_pick_place \
-    --kinematic-attachment --viewer
+python -m planning.inspect_ag95_physical --hold-seconds 2
+```
+
+该窗口是纯 MuJoCo，不会连接真机。屏幕中的黄色点为两侧实际指垫中心，紫色点为其物理中点。
+
+```bash
+MUJOCO_GL=egl python -m planning.sim_graspnet_pick_place --viewer
 ```
 
 带 `--viewer` 的执行默认以 `0.5` 倍仿真时间播放，且每次控制更新最多移动末端
@@ -189,9 +199,9 @@ python -m planning.sim_graspnet_pick_place \
 限速；`--cartesian-step-m 0.005` 可进一步让轨迹更细。无 `--viewer` 的批量验证不会等待。
 
 转运使用 `z=0.90 m` 的两段高空通道，再下降至白盒内 `z=0.76 m` 释放，避免在低位横扫盒壁。
-每个候选从干净场景开始；默认按“质量−末端变化代价”排序尝试最多五个，任何碰撞、不可达或放置失败
-都会转向下一个候选。只有 `pick_place=SUCCESS; mode=KINEMATIC_ATTACHMENT` 才说明该仿真规划闭环通过。
-物理接触模式必须等待 AG95 工具偏置/接触抓取独立通过后再开放。
+每个候选从干净场景开始；默认按“质量−末端变化代价”排序尝试最多五个，任何碰撞、不可达、物理抓取
+失败或放置失败都会转向下一个候选。只有 `pick_place=SUCCESS; mode=PHYSICAL_CONTACT` 才说明一次
+仿真物理抓取和放置均通过；这仍不替代真机 TCP、夹口与力控标定。
 
 当前入口严格拒绝直线 IK 插补中任何白盒接触；这不是用来绕过碰撞的执行器。若所有候选在预抓取前
 均被拒绝，下一步是接入 OMPL 生成关节空间无碰撞路径（含中间观察/抬升路点），再沿路径逐点复用
