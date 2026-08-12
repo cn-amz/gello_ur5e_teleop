@@ -29,6 +29,11 @@ def run(args: argparse.Namespace) -> None:
             env.model, env.data, show_left_ui=False, show_right_ui=False
         )
         viewer.opt.frame = mujoco.mjtFrame.mjFRAME_SITE
+        # AG95 visual meshes are intentionally assigned to group 2; make the
+        # inspector explicit about showing all render groups.  This prevents a
+        # viewer configuration inherited from MuJoCo defaults hiding the
+        # gripper while its reference sites remain visible.
+        viewer.opt.geomgroup[:] = 1
         viewer.opt.sitegroup[:] = 1
         for label, ctrl in (("OPEN", 0.0), ("HALF", 127.5), ("CLOSED", 255.0)):
             env.data.ctrl[env.gripper_actuator_id] = ctrl
