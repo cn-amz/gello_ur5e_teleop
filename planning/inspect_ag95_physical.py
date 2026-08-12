@@ -1,4 +1,4 @@
-"""Visually inspect the physical AG95 used by the fruit planning scene.
+"""Visually inspect the AG95 assembly used by the fruit planning scene.
 
 This tool opens only a MuJoCo viewer.  It never imports or connects to RTDE,
 GELLO, a camera, or a gripper serial device.
@@ -12,7 +12,6 @@ import time
 import mujoco
 import numpy as np
 
-from planning.ag95_physical import jaw_gap
 from planning.pick_place_env import PickPlaceEnv
 
 
@@ -28,16 +27,12 @@ def run(args: argparse.Namespace) -> None:
         viewer = mujoco.viewer.launch_passive(
             env.model, env.data, show_left_ui=False, show_right_ui=False
         )
-        # This is a visual-model inspector, not a collision debugger.  Keep
-        # only group 2 (the robot and AG95 render meshes) and marker sites.
-        # In particular, collision group 3 must stay hidden: its coarser
-        # meshes enclose the vendor meshes and hide them completely.
+        # Render geometry is group 2.  Keep collision group 3 hidden so the
+        # inspection window stays focused on the AG95 exterior model.
         viewer.opt.geomgroup[:] = 0
         viewer.opt.geomgroup[2] = 1
         viewer.opt.sitegroup[:] = 0
         viewer.opt.sitegroup[5] = 1
-        # mjFRAME_SITE draws an axis at every site and visually overwhelms a
-        # small gripper.  The coloured pad/pinch spheres remain visible.
         viewer.opt.frame = mujoco.mjtFrame.mjFRAME_NONE
         gripper_base = env.data.body("ag95_base_link").xpos.copy()
         viewer.cam.lookat[:] = gripper_base
@@ -45,7 +40,7 @@ def run(args: argparse.Namespace) -> None:
         viewer.cam.azimuth = 135.0
         viewer.cam.elevation = -20.0
         print(
-            "AG95 inspector: visual group=2, collision group=3 hidden; "
+            "AG95 inspector: visual assembly, collision group=3 hidden; "
             f"camera lookat={np.round(gripper_base, 3)}"
         )
         for label, ctrl in (("OPEN", 0.0), ("HALF", 127.5), ("CLOSED", 255.0)):
@@ -53,14 +48,12 @@ def run(args: argparse.Namespace) -> None:
             deadline = time.monotonic() + args.hold_seconds
             while time.monotonic() < deadline and viewer.is_running():
                 mujoco.mj_step(env.model, env.data)
-                env.sync_ag95_reference_sites()
                 viewer.sync()
                 time.sleep(env.model.opt.timestep / args.playback_rate)
-            left = env.data.site("ag95_left_tip").xpos
-            right = env.data.site("ag95_right_tip").xpos
+            master_joint = env.model.joint("ag95_right_knuckle")
+            master_angle = env.data.qpos[master_joint.qposadr[0]]
             print(
-                f"{label}: pad_gap={jaw_gap(env.model, env.data) * 1000:.1f} mm; "
-                f"midpoint_error={np.linalg.norm(env.gripper_pinch_position() - (left + right) / 2) * 1000:.4f} mm"
+                f"{label}: visual master-joint angle={np.degrees(master_angle):.1f} deg"
             )
         while viewer.is_running():
             viewer.sync()

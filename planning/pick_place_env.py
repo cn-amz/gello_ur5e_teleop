@@ -20,14 +20,6 @@ import gymnasium as gym
 from gymnasium import spaces
 from collections import deque
 
-from planning.ag95_physical import (
-    pad_midpoint_local,
-    pinch_position,
-    sync_reference_sites,
-    tool_frame_in_base,
-    tool_rotation,
-)
-
 try:  # supports both `python -m planning...` and direct script execution
     from planning.fruit_task import (
         BANANA_SPAWN_X_RANGE,
@@ -150,10 +142,8 @@ class PickPlaceEnv(gym.Env):
         base_id = self.model.body("base").id
         self.model.body_pos[base_id] = [0.0, 0.0, TABLE_Z]
 
-        from teleop.sim_mounts import mount_d435i_aligned_to_park
-        # The fruit scene compiles AG95 directly under wrist_3_link.  Do not
-        # alter its body parent after model compilation: that would sever the
-        # fixed flange chain and invalidate the contact kinematics.
+        from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
+        mount_ag95_at_flange(self.model)
         mount_d435i_aligned_to_park(self.model)
         self.external_camera_metadata = None
         if external_camera_calibration is not None:
@@ -225,52 +215,40 @@ class PickPlaceEnv(gym.Env):
         self.prev_ee_pos = np.zeros(3)
         self.ee_vel_history = deque(maxlen=5)
 
+    # The current fruit scene uses the established AG95 visual/kinematic
+    # assembly.  These helpers preserve the existing planner interface; they
+    # deliberately do not claim pad-level physical contact fidelity.
     def sync_ag95_reference_sites(self) -> np.ndarray:
-        """Update compatibility TCP sites to the real moving AG95 pad midpoint."""
-        midpoint = sync_reference_sites(self.model, self.data)
+        """Refresh the visual AG95 kinematics and return its pinch site."""
         mujoco.mj_forward(self.model, self.data)
-        return midpoint
+        return self.data.site("gripper_pinch").xpos.copy()
 
     def settle_ag95_gripper(self, ctrl: float, *, steps: int = 300) -> None:
-        """Let the physical AG95 settle at a requested 0--255 command.
-
-        This prevents an episode reset from reporting a half-closed aperture
-        merely because the passive linkage did not have enough substeps to
-        relax before perception begins.
-        """
+        """Let the visual AG95 actuator settle at a requested 0--255 command."""
         if steps <= 0:
             raise ValueError("steps must be positive")
         self.data.ctrl[self.gripper_actuator_id] = float(np.clip(ctrl, 0.0, 255.0))
         for _ in range(steps):
             mujoco.mj_step(self.model, self.data)
-        self.sync_ag95_reference_sites()
 
     def gripper_pinch_position(self) -> np.ndarray:
-        """Return the physical midpoint of the two AG95 collision pads."""
-        return pinch_position(self.model, self.data)
+        """Return the AG95 visual pinch reference, not a contact-certified TCP."""
+        return self.data.site("gripper_pinch").xpos.copy()
 
     def gripper_tool_rotation(self) -> np.ndarray:
-        """Return the physical pad-derived AG95 tool orientation in world axes."""
-        return tool_rotation(self.model, self.data)
+        """Return the legacy AG95 tool orientation used by existing planning."""
+        return self.data.site("attachment_site").xmat.reshape(3, 3).copy()
 
     def gripper_pinch_offset_in_attachment(self) -> np.ndarray:
-        """Return the current physical pinch offset expressed in attachment axes."""
-        base_id = self.model.body("ag95_base_link").id
-        attachment_rotation = self.data.site("attachment_site").xmat.reshape(3, 3)
-        base_rotation = self.data.xmat[base_id].reshape(3, 3)
-        base_origin_in_attachment = attachment_rotation.T @ (
-            self.data.xpos[base_id] - self.data.site("attachment_site").xpos
-        )
-        return base_origin_in_attachment + attachment_rotation.T @ base_rotation @ (
-            pad_midpoint_local(self.model, self.data)
+        """Return the visual pinch offset expressed in attachment axes."""
+        attachment = self.data.site("attachment_site")
+        return attachment.xmat.reshape(3, 3).T @ (
+            self.gripper_pinch_position() - attachment.xpos
         )
 
     def gripper_tool_frame_in_attachment(self) -> np.ndarray:
-        """Return the AG95 pad-derived tool axes expressed in attachment axes."""
-        base_id = self.model.body("ag95_base_link").id
-        attachment_rotation = self.data.site("attachment_site").xmat.reshape(3, 3)
-        base_rotation = self.data.xmat[base_id].reshape(3, 3)
-        return attachment_rotation.T @ base_rotation @ tool_frame_in_base(self.model, self.data)
+        """The visual AG95 tool frame coincides with attachment-site axes."""
+        return np.eye(3)
 
     # ================================================================
     #  IK Solver (Damped Least Squares)
@@ -459,8 +437,6 @@ class PickPlaceEnv(gym.Env):
             self.target_object = OBJECT_NAMES[0]
 
         mujoco.mj_forward(self.model, self.data)
-        self.sync_ag95_reference_sites()
-
         # Hold arm at home while objects settle onto table
         for _ in range(200):
             self.model.body_pos[base_id] = [0.0, 0.0, TABLE_Z]
@@ -469,8 +445,6 @@ class PickPlaceEnv(gym.Env):
             for jid in self.arm_joint_ids:
                 self.data.qvel[self.model.jnt_dofadr[jid]] = 0.0
             mujoco.mj_step(self.model, self.data)
-
-        self.settle_ag95_gripper(0.0)
 
         self.steps = 0
         self.last_action = np.zeros(self.action_space.shape, dtype=np.float32)
@@ -527,8 +501,6 @@ class PickPlaceEnv(gym.Env):
                     self.data.qvel[self.model.jnt_dofadr[jid]] = 0.0
                 self.data.ctrl[self.gripper_actuator_id] = gripper_cmd
                 mujoco.mj_step(self.model, self.data)
-
-        self.sync_ag95_reference_sites()
 
         self.steps += 1
 
