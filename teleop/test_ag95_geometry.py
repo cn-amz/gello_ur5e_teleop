@@ -116,6 +116,46 @@ def test_aligned_d435i_matches_park_after_legacy_axis_conversion():
                        PARK_FLANGE_T_D435I_OPTICAL, atol=1e-9)
 
 
+def test_external_camera_uses_recorded_eye_to_hand_calibration():
+    import json
+    import mujoco
+    from teleop.sim_mounts import (
+        MENAGERIE_BASE_T_RTDE_BASE_LINK,
+        OPENCV_T_MUJOCO_RENDER_CAMERA,
+        configure_external_camera_from_calibration,
+    )
+
+    calibration_path = PROJECT_ROOT / "calibration" / "external_20260729" / "calibration_result.json"
+    payload = json.loads(calibration_path.read_text(encoding="utf-8"))
+    base_T_opencv = np.asarray(
+        payload["recommended_extrinsics"]["matrix"], dtype=np.float64
+    )
+    model = mujoco.MjModel.from_xml_path(
+        str(PROJECT_ROOT / "scenes" / "scene_desktop_replay.xml")
+    )
+    model.body_pos[model.body("base").id] = [0.0, 0.0, 0.615]
+    data = mujoco.MjData(model)
+    report = configure_external_camera_from_calibration(model, data, calibration_path)
+    camera_id = model.camera("external_rgb_camera").id
+    base_id = model.body("base").id
+    expected_world_T_render = np.eye(4)
+    expected_world_T_render[:3, :3] = data.xmat[base_id].reshape(3, 3)
+    expected_world_T_render[:3, 3] = data.xpos[base_id]
+    expected_world_T_render = (
+        expected_world_T_render
+        @ MENAGERIE_BASE_T_RTDE_BASE_LINK
+        @ base_T_opencv
+        @ OPENCV_T_MUJOCO_RENDER_CAMERA
+    )
+    assert report["method"] == "park"
+    assert np.allclose(data.cam_xpos[camera_id], expected_world_T_render[:3, 3])
+    assert np.allclose(
+        data.cam_xmat[camera_id].reshape(3, 3), expected_world_T_render[:3, :3]
+    )
+    expected_fovy = np.degrees(2.0 * np.arctan(480.0 / (2.0 * 590.3422956499193)))
+    assert abs(model.cam_fovy[camera_id] - expected_fovy) < 1e-12
+
+
 def test_ag95_exposes_existing_gripper_control_api():
     import mujoco
 

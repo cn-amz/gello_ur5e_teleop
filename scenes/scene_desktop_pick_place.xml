@@ -71,6 +71,14 @@
             fovy="60"
             resolution="1280 720"/>
 
+    <!-- Replaced at replay startup from the real eye-to-hand calibration. -->
+    <camera name="external_rgb_camera"
+            pos="0 0 1"
+            quat="1 0 0 0"
+            mode="fixed"
+            fovy="45"
+            resolution="640 480"/>
+
     <!-- Visual marker for the overview camera position -->
     <body name="scene_overview_marker" pos="0 -2.0 1.8" mocap="true">
       <geom name="cam_marker_sphere" type="sphere" size="0.025"

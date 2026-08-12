@@ -13,7 +13,7 @@ Usage:
 
 Controls:
     R / Enter  — Run one pick-and-place cycle
-    C          — Cycle camera (free / D435i / overview)
+    C          — Cycle camera (free / wrist D435i / external RGB-D / overview)
     A          — Toggle auto-loop mode
     D          — Toggle demo recording
     ESC        — Quit
@@ -39,13 +39,42 @@ from pathlib import Path
 import mujoco
 import mujoco.viewer
 
+try:  # supports both `python -m planning...` and direct script execution
+    from planning.fruit_task import (
+        BANANA_SPAWN_X_RANGE,
+        BANANA_SPAWN_Y_RANGE,
+        FRUIT_NAMES,
+        TARGET_BIN_CENTER_XY,
+        TARGET_BIN_INNER_HALF_SIZE_XY,
+        fruit_spec,
+    )
+    from planning.smolvla_contract import (
+        ctrl_255_to_closedness,
+        make_action as make_smolvla_action,
+        make_state as make_smolvla_state,
+    )
+except ModuleNotFoundError:  # pragma: no cover - direct `python pick_place_controller.py`
+    from fruit_task import (
+        BANANA_SPAWN_X_RANGE,
+        BANANA_SPAWN_Y_RANGE,
+        FRUIT_NAMES,
+        TARGET_BIN_CENTER_XY,
+        TARGET_BIN_INNER_HALF_SIZE_XY,
+        fruit_spec,
+    )
+    from smolvla_contract import (
+        ctrl_255_to_closedness,
+        make_action as make_smolvla_action,
+        make_state as make_smolvla_state,
+    )
+
 # ── Paths ──────────────────────────────────────────────────────────
 SCENE_XML = str(Path(__file__).resolve().parents[1] / "scenes" /
-                "scene_desktop_pick_place.xml")
+                "scene_desktop_fruit_pick_place.xml")
 
 # ── Scene Constants (must match scene XML) ─────────────────────────
 TABLE_Z = 0.60
-OBJECT_NAMES = ["bottle", "cup"]
+OBJECT_NAMES = FRUIT_NAMES
 
 UR5E_JOINT_NAMES = [
     "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
@@ -57,14 +86,11 @@ UR5E_ACTUATOR_NAMES = [
 ]
 UR5E_HOME = np.array([-np.pi/2, -np.pi/2, -np.pi/2, -np.pi/2, np.pi/2, 0.0])
 
-# Bin: 21×17×5 cm inner volume (center at floor + half depth)
-BIN_CENTER = np.array([0.35, -0.70, TABLE_Z + 0.044])
-BIN_HALF_SIZE = np.array([0.10, 0.08, 0.025])
-
-# Object spawn ranges (on table, within arm reach)
-SPAWN_X_RANGE = (-0.50, 0.50)
-SPAWN_Y_RANGE = (-0.75, -0.15)
-SPAWN_Z = TABLE_Z + 0.07
+# A4-symmetric task layout: banana right, A4 placement box left.
+BIN_CENTER = np.array([*TARGET_BIN_CENTER_XY, TABLE_Z + 0.044])
+BIN_HALF_SIZE = np.array([*TARGET_BIN_INNER_HALF_SIZE_XY, 0.025])
+SPAWN_X_RANGE = BANANA_SPAWN_X_RANGE
+SPAWN_Y_RANGE = BANANA_SPAWN_Y_RANGE
 
 # IK solver
 DLS_LAMBDA = 0.1
@@ -97,7 +123,7 @@ class State(Enum):
 class PickPlaceController:
     """State-machine pick-and-place controller with DLS IK control."""
 
-    def __init__(self, scene_xml=SCENE_XML):
+    def __init__(self, scene_xml=SCENE_XML, external_camera_calibration=None):
         # ── Load MuJoCo model ──────────────────────────────────
         self.model = mujoco.MjModel.from_xml_path(scene_xml)
         self.data = mujoco.MjData(self.model)
@@ -109,6 +135,12 @@ class PickPlaceController:
         from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
         mount_ag95_at_flange(self.model)
         mount_d435i_aligned_to_park(self.model)
+        self.external_camera_metadata = None
+        if external_camera_calibration is not None:
+            from teleop.sim_mounts import configure_external_camera_from_calibration
+            self.external_camera_metadata = configure_external_camera_from_calibration(
+                self.model, self.data, external_camera_calibration
+            )
 
         # ── Index arm joints ───────────────────────────────────
         self.arm_joint_ids = []
@@ -125,6 +157,7 @@ class PickPlaceController:
 
         # ── Cameras ────────────────────────────────────────────
         self.d435i_camera_id = self.model.camera("d435i_rgb_camera").id
+        self.external_camera_id = self.model.camera("external_rgb_camera").id
         self.overview_camera_id = self.model.camera("scene_overview").id
 
         # ── Index objects ──────────────────────────────────────
@@ -179,6 +212,18 @@ class PickPlaceController:
     def _get_arm_qpos(self):
         return np.array([self.data.qpos[a] for a in self.arm_qpos_addrs])
 
+    def get_smolvla_state(self):
+        """Return the exact seven-D state expected by SmolVLA."""
+        gripper = ctrl_255_to_closedness(self.data.ctrl[self.gripper_actuator_id])
+        return make_smolvla_state(self._get_arm_qpos(), gripper)
+
+    def get_smolvla_action(self):
+        """Expose the controller's current joint/gripper command for demos."""
+        return make_smolvla_action(
+            self._get_arm_qpos(),
+            1.0 if self.gripper_closed else 0.0,
+        )
+
     def _set_arm_qpos(self, q):
         """Set arm joint positions, clipped to joint limits."""
         for i, addr in enumerate(self.arm_qpos_addrs):
@@ -212,20 +257,16 @@ class PickPlaceController:
         return self.data.qpos[addr:addr+3].copy()
 
     def _get_object_center_z(self, name):
-        """Object center Z accounting for collision geom offset."""
-        pos_z = self._get_object_pos(name)[2]
-        if name == "bottle":
-            return pos_z + 0.015  # collision offset
-        else:  # cup
-            return pos_z  # collision at body origin
+        """Fruit grasp-center Z from the shared task geometry metadata."""
+        return self._get_object_pos(name)[2] + fruit_spec(name).grasp_center_z_offset
 
     def _randomize_object(self, name):
         """Place object at random position on table."""
         x = np.random.uniform(*SPAWN_X_RANGE)
         y = np.random.uniform(*SPAWN_Y_RANGE)
         addr = self.object_qpos_addrs[name]
-        self.data.qpos[addr:addr+3] = [x, y, SPAWN_Z]
-        self.data.qpos[addr+3:addr+7] = [1, 0, 0, 0]
+        self.data.qpos[addr:addr+3] = [x, y, fruit_spec(name).spawn_z]
+        self.data.qpos[addr+3:addr+7] = fruit_spec(name).spawn_quat_wxyz
         vel_addr = self.object_qvel_addrs[name]
         self.data.qvel[vel_addr:vel_addr+6] = 0.0
 
@@ -236,13 +277,9 @@ class PickPlaceController:
         and half-height) against bin floor, plus XY within walls.
         """
         pos = self._get_object_pos(name)
-        # Compute approximate bottom Z of the collision geometry
-        if name == "bottle":
-            # collision at pos [0,0,0.015], half-height 0.08
-            bottom_z = pos[2] + 0.015 - 0.08
-        else:
-            # cup: collision at origin, half-height 0.05
-            bottom_z = pos[2] - 0.05
+        # The shared primitive geometry owns this value; no fruit-specific
+        # controller branch is allowed here.
+        bottom_z = pos[2] - fruit_spec(name).bottom_z_offset
 
         in_xy = (abs(pos[0] - BIN_CENTER[0]) < BIN_HALF_SIZE[0] and
                  abs(pos[1] - BIN_CENTER[1]) < BIN_HALF_SIZE[1])
@@ -514,7 +551,7 @@ class PickPlaceController:
         # ── Print header ───────────────────────────────────────
         print("\n" + "=" * 55)
         print("  Traditional Pick-and-Place Controller")
-        print("  [R/Enter] Run one cycle   |  [C] Cycle camera")
+        print("  [R/Enter] Run one cycle   |  [C] Cycle camera (wrist/external)")
         print("  [A] Toggle auto-loop       |  [D] Toggle recording")
         print("  [ESC] Quit")
         print("=" * 55)
@@ -528,7 +565,7 @@ class PickPlaceController:
         print(f"  Recording: {'ON' if self.recording else 'OFF'}")
         print("=" * 55)
 
-        camera_mode = [0]  # 0=free, 1=D435i, 2=overview
+        camera_mode = [0]  # 0=free, 1=wrist D435i, 2=external, 3=overview
         frame = 0
 
         with mujoco.viewer.launch_passive(
@@ -545,16 +582,19 @@ class PickPlaceController:
 
                     # ── Camera toggle ──────────────────────────
                     if camera_cycle[0]:
-                        camera_mode[0] = (camera_mode[0] + 1) % 3
+                        camera_mode[0] = (camera_mode[0] + 1) % 4
                         if camera_mode[0] == 0:
                             viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
                         elif camera_mode[0] == 1:
                             viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
                             viewer.cam.fixedcamid = self.d435i_camera_id
+                        elif camera_mode[0] == 2:
+                            viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+                            viewer.cam.fixedcamid = self.external_camera_id
                         else:
                             viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
                             viewer.cam.fixedcamid = self.overview_camera_id
-                        labels = ["Free", "D435i wrist", "Overview"]
+                        labels = ["Free", "D435i wrist", "External RGB-D", "Overview"]
                         print(f"\n[Camera] {labels[camera_mode[0]]}")
                         camera_cycle[0] = False
 
@@ -608,6 +648,11 @@ class PickPlaceController:
                         self.current_episode.append({
                             "ee_pos": self._get_ee_pos(),
                             "gripper": 1.0 if self.gripper_closed else 0.0,
+                            # Kept alongside legacy Cartesian fields so these
+                            # deterministic plans can seed SmolVLA-format
+                            # demonstrations without an IK reconstruction.
+                            "smolvla_state": self.get_smolvla_state(),
+                            "smolvla_action": self.get_smolvla_action(),
                             "target_object": self.target_object,
                             "object_pos": self._get_object_pos(
                                 self.target_object
@@ -682,7 +727,13 @@ if __name__ == "__main__":
         "--record", action="store_true",
         help="Record demonstration data for imitation learning"
     )
+    parser.add_argument(
+        "--external-camera-calibration", type=Path, default=None,
+        help="validated eye-to-hand calibration JSON for external_rgb_camera",
+    )
     args = parser.parse_args()
 
-    controller = PickPlaceController()
+    controller = PickPlaceController(
+        external_camera_calibration=args.external_camera_calibration
+    )
     controller.run(auto_loop=args.auto, record=args.record)

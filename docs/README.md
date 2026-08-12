@@ -38,7 +38,9 @@ python teleop/gamepad_teleop.py
 | `CLAUDE.md` | 项目地图与架构 |
 | `TECHNICAL_REFERENCE.md` | 所有技术参数的单点真相源 |
 | `OPERATION.md` | 操作指南 |
+| `GRASPNET.md` | GraspNet 专用环境、仿真 RGB-D 识别、候选诊断与多视角补全路线 |
 | `SMOLVLA_AUTONOMY_RUNBOOK.md` | SmolVLA 自主执行：先验证推理、再启动下发 |
+| `REPLAY.md` | 原始真机采集与 SmolVLA 执行的 MuJoCo + 双相机回放操作说明 |
 | `EXPERIMENTS/2026-08-04-smolvla-autonomy-dry-run.md` | SmolVLA 边缘端双相机/RTDE 60 秒 dry-run 实验记录 |
 | `QUICKSTART_REAL_DATA_COLLECTION.md` | 真机双相机采集的最短安全启动流程 |
 | `TROUBLESHOOTING.md` | 问题与解决记录 |

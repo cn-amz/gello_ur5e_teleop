@@ -25,6 +25,79 @@ python teleop/view_ag95_geometry.py
 
 > 无 GELLO 硬件时自动进入纯仿真模式，UR5e 锁定在 home 位。
 
+### 香蕉 GraspNet 仿真识别（只感知，不控制机械臂）
+
+此流程使用水果场景的**外置 RGB-D 仿真相机**验证：深度图、香蕉分割、GraspNet
+候选和 NMS。它不连接 RTDE、GELLO 或夹爪，也不会向仿真或真机发送动作。
+
+首次使用或脚本更新后，先确保专用环境已补齐依赖：
+
+```bash
+bash planning/setup_graspnet_runtime_env.sh
+source /home/kaly-guo/anaconda3/etc/profile.d/conda.sh
+conda activate /media/kaly-guo/gello_data/envs/graspnet
+```
+
+从项目根目录运行识别并打开候选检查窗口：
+
+```bash
+cd /home/kaly-guo/CodeSpcae/gello_teleop
+MUJOCO_GL=egl python -m planning.sim_graspnet_perception \
+    --camera external --visualize
+```
+
+输出写入 `/tmp/gello_graspnet_sim/`：RGB-D、香蕉掩码、完整工作区点云、香蕉点云及
+三阶段候选（原始、全部 NMS 后、香蕉邻近）。窗口默认显示最多 50 个香蕉邻近候选，而非
+过去的 10 个；可用 `--visualize-top-k 100` 临时查看更多。默认以 `1280×960` 渲染，
+提高香蕉像素数量。固定演示初始位已调整为让 home 姿态下腕部相机可见香蕉，因此也可使用
+`--camera wrist` 验证真实的腕部 RGB-D 路径；A4 随机域中的位置仍需先移动到观察位姿。
+
+GraspNet 的单个候选是相机坐标系的 17 维向量：
+
+```text
+[score, width, height, depth, R(3×3), translation(3), object_id]
+```
+
+其中 `R` 是夹爪姿态，`translation` 是抓取中心，`width` 是预测开口宽度；它还不是
+UR5e 关节目标。流程将完整工作区点云送入 GraspNet，再以香蕉点云筛选候选；不得把少量
+香蕉像素重复到 20,000 点作为模型输入。候选仍须经过坐标变换、碰撞检查和 IK 后才可执行。
+独立的环境、文件、可视化图例、单视角局限和故障排查见
+[GraspNet 仿真感知指南](GRASPNET.md)。
+
+完成腕部识别检查后，可运行仅移动到预抓取点的仿真 dry-run；夹爪在整个过程中强制张开：
+
+```bash
+MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp
+```
+
+预抓取成功后，仍不闭合夹爪的下探检查为：
+
+```bash
+MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp --descend
+```
+
+仅当前两级均成功后，才可尝试 MuJoCo 接触式闭合与抬起：
+
+```bash
+MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp \
+    --descend --use-candidate-orientation --close-lift
+```
+
+查看前五个通过场景点云和 MuJoCo 轨迹碰撞门的 GraspNet 姿态（全程张开夹爪）可运行：
+
+```bash
+python -m planning.sim_graspnet_top5_review --viewer --hold-seconds 3
+```
+
+完整仿真链路（抓取、抬起、放置白盒、释放）当前仅开放运动学附着验证模式：
+
+```bash
+python -m planning.sim_graspnet_pick_place --kinematic-attachment --viewer
+```
+
+可视化默认以半速播放、每次末端最多移动 1 cm。想更慢观察可附加
+`--playback-rate 0.25 --cartesian-step-m 0.005`；`--playback-rate 1.0` 为实时。
+
 ### AG95 几何安装检查
 
 `python teleop/view_ag95_geometry.py` 使用与 `gello_teleop.py` 相同的
@@ -145,17 +218,12 @@ servoJ 的目标**，MuJoCo 手臂和物理手臂不一致就说明真出了问�
 单帧坏包（跳变 > 15°）只会保持上一目标，不脱离 —— 掉一两个 Dynamixel 包
 不该踢掉整个会话。
 
+接入参数（对齐阈值、斜坡时间、自动接入开关）见 `TECHNICAL_REFERENCE.md §9.6`。
+
 ### 真机限幅
 
-保守起步，全部在 `teleop/real/config.py` 里可调：
-
-| 参数 | 值 |
-|---|---|
-| 关节速度 | 0.5 rad/s ≈ 29°/s |
-| 关节加速度 | 2.0 rad/s² ≈ 115°/s² |
-| 软限位 | 比真实限位内缩 10°（±170°） |
-| TCP 下限 | base 系 z ≥ 3 cm |
-| 控制频率 | 100 Hz |
+保守起步，全部在 `teleop/real/config.py` 里可调；当前值与说明见
+`TECHNICAL_REFERENCE.md §9.4`（关节速度 / 加速度 / 软限位 / TCP 下限 / 控制频率）。
 
 调完限幅重跑 `python teleop/real/run_tests.py` 确认滤波器仍然收敛。
 

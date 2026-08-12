@@ -25,6 +25,14 @@
   <worldbody>
     <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
     <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
+    <!-- The replay tool replaces this placeholder pose with the calibrated
+         fixed external-camera transform from calibration_result.json. -->
+    <camera name="external_rgb_camera"
+            pos="0 0 1"
+            quat="1 0 0 0"
+            mode="fixed"
+            fovy="45"
+            resolution="640 480"/>
   </worldbody>
 
   <!-- D435i is re-parented in Python; AG95 is visual-only in this scene. -->
