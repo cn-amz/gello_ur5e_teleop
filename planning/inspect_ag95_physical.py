@@ -44,10 +44,9 @@ def run(args: argparse.Namespace) -> None:
             f"camera lookat={np.round(gripper_base, 3)}"
         )
         for label, ctrl in (("OPEN", 0.0), ("HALF", 127.5), ("CLOSED", 255.0)):
-            env.data.ctrl[env.gripper_actuator_id] = ctrl
+            env.settle_ag95_gripper(ctrl)
             deadline = time.monotonic() + args.hold_seconds
             while time.monotonic() < deadline and viewer.is_running():
-                mujoco.mj_step(env.model, env.data)
                 viewer.sync()
                 time.sleep(env.model.opt.timestep / args.playback_rate)
             master_joint = env.model.joint("ag95_right_knuckle")

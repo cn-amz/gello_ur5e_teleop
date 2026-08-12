@@ -219,17 +219,37 @@ class PickPlaceEnv(gym.Env):
     # assembly.  These helpers preserve the existing planner interface; they
     # deliberately do not claim pad-level physical contact fidelity.
     def sync_ag95_reference_sites(self) -> np.ndarray:
-        """Refresh the visual AG95 kinematics and return its pinch site."""
+        """Refresh deterministic visual AG95 kinematics and return its pinch site."""
         mujoco.mj_forward(self.model, self.data)
         return self.data.site("gripper_pinch").xpos.copy()
 
     def settle_ag95_gripper(self, ctrl: float, *, steps: int = 300) -> None:
-        """Let the visual AG95 actuator settle at a requested 0--255 command."""
+        """Set the visual AG95 deterministically at a requested 0--255 command."""
         if steps <= 0:
             raise ValueError("steps must be positive")
-        self.data.ctrl[self.gripper_actuator_id] = float(np.clip(ctrl, 0.0, 255.0))
-        for _ in range(steps):
-            mujoco.mj_step(self.model, self.data)
+        self._set_visual_ag95_closedness(float(ctrl) / 255.0)
+
+    def _set_visual_ag95_closedness(self, closedness: float) -> None:
+        """Map one gripper command to the coupled visual AG95 joint pose.
+
+        This mesh assembly is used for planning visualisation; its source
+        four-bar loop cannot be represented as independent MuJoCo hinges.
+        Setting all driven visual links together avoids the former case where
+        only the lower linkage rotated while the fingers stayed open.
+        """
+        closedness = float(np.clip(closedness, 0.0, 1.0))
+        target = 0.6524 * closedness
+        for name in (
+            "ag95_right_knuckle",
+            "ag95_left_knuckle",
+            "ag95_right_proximal_joint",
+            "ag95_left_proximal_joint",
+        ):
+            joint = self.model.joint(name)
+            self.data.qpos[joint.qposadr[0]] = target
+            self.data.qvel[self.model.jnt_dofadr[joint.id]] = 0.0
+        self.data.ctrl[self.gripper_actuator_id] = closedness * 255.0
+        mujoco.mj_forward(self.model, self.data)
 
     def gripper_pinch_position(self) -> np.ndarray:
         """Return the AG95 visual pinch reference, not a contact-certified TCP."""
@@ -420,7 +440,7 @@ class PickPlaceEnv(gym.Env):
             self.data.ctrl[self.arm_actuator_ids[i]] = UR5E_HOME[i]
 
         # Open gripper
-        self.data.ctrl[self.gripper_actuator_id] = 0.0
+        self._set_visual_ag95_closedness(0.0)
 
         # Randomly select target object and spawn all objects
         if self.domain_randomization:
@@ -445,6 +465,8 @@ class PickPlaceEnv(gym.Env):
             for jid in self.arm_joint_ids:
                 self.data.qvel[self.model.jnt_dofadr[jid]] = 0.0
             mujoco.mj_step(self.model, self.data)
+
+        self._set_visual_ag95_closedness(0.0)
 
         self.steps = 0
         self.last_action = np.zeros(self.action_space.shape, dtype=np.float32)
@@ -484,7 +506,7 @@ class PickPlaceEnv(gym.Env):
             for _ in range(self.steps_per_policy):
                 for actuator_id, target in zip(self.arm_actuator_ids, joint_target):
                     self.data.ctrl[actuator_id] = target
-                self.data.ctrl[self.gripper_actuator_id] = gripper_cmd
+                self._set_visual_ag95_closedness(gripper_closedness)
                 mujoco.mj_step(self.model, self.data)
         else:
             delta_pos = self.last_action[:3]
@@ -499,8 +521,10 @@ class PickPlaceEnv(gym.Env):
                     self.data.qpos[addr] = interp_q[i]
                 for jid in self.arm_joint_ids:
                     self.data.qvel[self.model.jnt_dofadr[jid]] = 0.0
-                self.data.ctrl[self.gripper_actuator_id] = gripper_cmd
+                self._set_visual_ag95_closedness(gripper_cmd / 255.0)
                 mujoco.mj_step(self.model, self.data)
+
+        self._set_visual_ag95_closedness(gripper_cmd / 255.0)
 
         self.steps += 1
 
