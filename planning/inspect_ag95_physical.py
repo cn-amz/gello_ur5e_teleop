@@ -28,14 +28,26 @@ def run(args: argparse.Namespace) -> None:
         viewer = mujoco.viewer.launch_passive(
             env.model, env.data, show_left_ui=False, show_right_ui=False
         )
-        viewer.opt.frame = mujoco.mjtFrame.mjFRAME_SITE
-        # Visual geometry, including AG95, is in groups 0--2.  The coarser
-        # collision meshes are group 3 and envelope the visual mesh, so keep
-        # them hidden here: otherwise their opaque grey surface obscures the
-        # gripper that this inspector is meant to verify.
+        # This is a visual-model inspector, not a collision debugger.  Keep
+        # only group 2 (the robot and AG95 render meshes) and marker sites.
+        # In particular, collision group 3 must stay hidden: its coarser
+        # meshes enclose the vendor meshes and hide them completely.
         viewer.opt.geomgroup[:] = 0
-        viewer.opt.geomgroup[:3] = 1
-        viewer.opt.sitegroup[:] = 1
+        viewer.opt.geomgroup[2] = 1
+        viewer.opt.sitegroup[:] = 0
+        viewer.opt.sitegroup[5] = 1
+        # mjFRAME_SITE draws an axis at every site and visually overwhelms a
+        # small gripper.  The coloured pad/pinch spheres remain visible.
+        viewer.opt.frame = mujoco.mjtFrame.mjFRAME_NONE
+        gripper_base = env.data.body("ag95_base_link").xpos.copy()
+        viewer.cam.lookat[:] = gripper_base
+        viewer.cam.distance = 0.38
+        viewer.cam.azimuth = 135.0
+        viewer.cam.elevation = -20.0
+        print(
+            "AG95 inspector: visual group=2, collision group=3 hidden; "
+            f"camera lookat={np.round(gripper_base, 3)}"
+        )
         for label, ctrl in (("OPEN", 0.0), ("HALF", 127.5), ("CLOSED", 255.0)):
             env.data.ctrl[env.gripper_actuator_id] = ctrl
             deadline = time.monotonic() + args.hold_seconds
