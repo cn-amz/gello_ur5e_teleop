@@ -29,11 +29,12 @@ def run(args: argparse.Namespace) -> None:
             env.model, env.data, show_left_ui=False, show_right_ui=False
         )
         viewer.opt.frame = mujoco.mjtFrame.mjFRAME_SITE
-        # AG95 visual meshes are intentionally assigned to group 2; make the
-        # inspector explicit about showing all render groups.  This prevents a
-        # viewer configuration inherited from MuJoCo defaults hiding the
-        # gripper while its reference sites remain visible.
-        viewer.opt.geomgroup[:] = 1
+        # Visual geometry, including AG95, is in groups 0--2.  The coarser
+        # collision meshes are group 3 and envelope the visual mesh, so keep
+        # them hidden here: otherwise their opaque grey surface obscures the
+        # gripper that this inspector is meant to verify.
+        viewer.opt.geomgroup[:] = 0
+        viewer.opt.geomgroup[:3] = 1
         viewer.opt.sitegroup[:] = 1
         for label, ctrl in (("OPEN", 0.0), ("HALF", 127.5), ("CLOSED", 255.0)):
             env.data.ctrl[env.gripper_actuator_id] = ctrl
