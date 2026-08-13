@@ -18,6 +18,20 @@
     <body name="ag95_base_link">
       <geom type="mesh" mesh="ag95_base" material="ag95_dark" contype="0" conaffinity="0" group="2"/>
 
+      <!--
+        The two branches below form one four-bar mechanism per finger:
+
+          base -- crank -- rod
+            |              |
+         proximal -- distal
+
+        ``ag95_*_rod`` is the outer (most visible) connecting member.  Its
+        moving root is the crank pin; the other end is constrained to the
+        finger pin on ``ag95_*_distal`` in the equality section.  Keeping the
+        branches separate is necessary in MuJoCo because a body cannot have
+        two parents; the ``connect`` constraints below close the loops.
+      -->
+
       <!-- finger 2, AG95 URDF's +X side -->
       <body name="ag95_right_crank" pos="0.016 0 0.10586">
         <joint name="ag95_right_knuckle" type="hinge" axis="0 -1 0"
@@ -25,6 +39,9 @@
         <geom type="mesh" mesh="ag95_crank" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
         <body name="ag95_right_rod" pos="0.0292080077784 0 -0.0227132622407">
           <geom type="mesh" mesh="ag95_rod" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+          <!-- Origin is the rod's crank-side pivot. -->
+          <site name="ag95_right_rod_pin" pos="0 0 0"
+                type="sphere" size="0.0025" rgba="0 1 1 1" group="5"/>
         </body>
       </body>
       <body name="ag95_right_proximal" pos="0.016 0 0.10586">
@@ -36,6 +53,11 @@
         <geom type="mesh" mesh="ag95_proximal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
         <body name="ag95_right_distal" pos="0.0394969463769 0 0.0382752038125">
           <geom type="mesh" mesh="ag95_distal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+          <!-- This is exactly the rod-side pivot in distal-link coordinates.
+               At the open pose it equals the rod origin above; it must keep
+               doing so while the four-bar closes. -->
+          <site name="ag95_right_finger_pin" pos="-0.0102889385985 0 -0.0609884660532"
+                type="sphere" size="0.0025" rgba="0 1 1 1" group="5"/>
         </body>
       </body>
 
@@ -46,6 +68,8 @@
         <geom type="mesh" mesh="ag95_crank" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
         <body name="ag95_left_rod" pos="0.0292080077784 0 -0.0227132622407">
           <geom type="mesh" mesh="ag95_rod" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+          <site name="ag95_left_rod_pin" pos="0 0 0"
+                type="sphere" size="0.0025" rgba="0 1 1 1" group="5"/>
         </body>
       </body>
       <body name="ag95_left_proximal" pos="-0.016 0 0.10586" quat="0 0 0 1">
@@ -54,6 +78,8 @@
         <geom type="mesh" mesh="ag95_proximal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
         <body name="ag95_left_distal" pos="0.0394969463769 0 0.0382752038125">
           <geom type="mesh" mesh="ag95_distal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+          <site name="ag95_left_finger_pin" pos="-0.0102889385985 0 -0.0609884660532"
+                type="sphere" size="0.0025" rgba="0 1 1 1" group="5"/>
         </body>
       </body>
 
@@ -72,6 +98,17 @@
   </worldbody>
 
   <equality>
+    <!-- The outer linkage is not decorative: these two constraints are the
+         missing second attachment of each rod and turn the two open chains
+         into physical four-bar loops.  ``anchor`` is the verified open-pose
+         world point; MuJoCo stores the corresponding local point on both
+         bodies and enforces coincidence as they move. -->
+    <connect name="ag95_right_outer_link_closure"
+             body1="ag95_right_rod" body2="ag95_right_distal"
+             anchor="0.0452080077784 0 0.0831467377593"/>
+    <connect name="ag95_left_outer_link_closure"
+             body1="ag95_left_rod" body2="ag95_left_distal"
+             anchor="-0.0452080077784 0 0.0831467377593"/>
     <joint joint1="ag95_right_knuckle" joint2="ag95_left_knuckle"
            polycoef="0 1 0 0 0"/>
     <joint joint1="ag95_right_knuckle" joint2="ag95_right_proximal_joint"

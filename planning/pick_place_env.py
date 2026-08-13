@@ -232,10 +232,10 @@ class PickPlaceEnv(gym.Env):
     def _set_visual_ag95_closedness(self, closedness: float) -> None:
         """Map one gripper command to the coupled visual AG95 joint pose.
 
-        This mesh assembly is used for planning visualisation; its source
-        four-bar loop cannot be represented as independent MuJoCo hinges.
-        Setting all driven visual links together avoids the former case where
-        only the lower linkage rotated while the fingers stayed open.
+        The AG95 has explicit outer-link closure constraints in XML.  The
+        coupled joint values select its deterministic commanded pose; the
+        constraints keep the outer rod attached to the distal finger rather
+        than allowing the former open-chain visual assembly to separate.
         """
         closedness = float(np.clip(closedness, 0.0, 1.0))
         target = 0.6524 * closedness
