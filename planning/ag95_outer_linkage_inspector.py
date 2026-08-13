@@ -223,9 +223,9 @@ def run(args: argparse.Namespace) -> None:
     for _, pose in poses:
         validate_pose(pose)
 
-    from mujoco import viewer as mujoco_viewer
+    import mujoco.viewer
 
-    with mujoco_viewer.launch_passive(
+    with mujoco.viewer.launch_passive(
         model, data, show_left_ui=False, show_right_ui=False
     ) as viewer:
         viewer.opt.geomgroup[:] = 0
