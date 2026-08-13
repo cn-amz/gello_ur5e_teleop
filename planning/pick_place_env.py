@@ -215,106 +215,40 @@ class PickPlaceEnv(gym.Env):
         self.prev_ee_pos = np.zeros(3)
         self.ee_vel_history = deque(maxlen=5)
 
-    # The fruit scene contains the AG95's closed four-bar geometry.  The
-    # outer knuckle is driven; finger and outer-link poses are solved by
-    # MuJoCo's pin constraints rather than being hand-synchronised angles.
+    # The current fruit scene uses the established AG95 visual/kinematic
+    # assembly.  These helpers preserve the existing planner interface; they
+    # deliberately do not claim pad-level physical contact fidelity.
     def sync_ag95_reference_sites(self) -> np.ndarray:
-        """Refresh the compatibility TCP at the physical pad midpoint."""
+        """Refresh deterministic visual AG95 kinematics and return its pinch site."""
         mujoco.mj_forward(self.model, self.data)
-        left = self.data.site("ag95_left_tip").xpos
-        right = self.data.site("ag95_right_tip").xpos
-        midpoint = (left + right) * 0.5
-        base = self.data.body("ag95_base_link")
-        local_midpoint = base.xmat.reshape(3, 3).T @ (midpoint - base.xpos)
-        for name in ("ag95_pinch", "gripper_pinch"):
-            self.model.site_pos[self.model.site(name).id] = local_midpoint
-        mujoco.mj_forward(self.model, self.data)
-        return midpoint.copy()
+        return self.data.site("gripper_pinch").xpos.copy()
 
     def settle_ag95_gripper(self, ctrl: float, *, steps: int = 300) -> None:
-        """Set the constrained AG95 at a requested 0--255 command."""
+        """Set the visual AG95 deterministically at a requested 0--255 command."""
         if steps <= 0:
             raise ValueError("steps must be positive")
         self._set_visual_ag95_closedness(float(ctrl) / 255.0)
 
     def _set_visual_ag95_closedness(self, closedness: float) -> None:
-        """Map one command to the two driven AG95 outer-knuckle angles.
+        """Map one gripper command to the coupled visual AG95 joint pose.
 
-        The distal finger and outermost stabilising link are deliberately not
-        assigned here: their poses are the solution of the two physical pin
-        closures in ``models/ag95.xml``.  Directly copying the command to all
-        three joints was the former open-chain approximation and made the
-        pads rotate instead of staying parallel.
+        The AG95 has explicit outer-link closure constraints in XML.  The
+        coupled joint values select its deterministic commanded pose; the
+        constraints keep the outer rod attached to the distal finger rather
+        than allowing the former open-chain visual assembly to separate.
         """
         closedness = float(np.clip(closedness, 0.0, 1.0))
-        target = 0.93 * closedness
-        # ``reset`` first assigns the arm home qpos and then calls this
-        # helper.  Recompute the mounted AG95 frames before evaluating its
-        # local pin sites; otherwise Newton starts from stale world poses.
-        mujoco.mj_forward(self.model, self.data)
+        target = 0.6524 * closedness
         for name in (
-            "ag95_right_outer_knuckle_joint",
-            "ag95_left_outer_knuckle_joint",
+            "ag95_right_knuckle",
+            "ag95_left_knuckle",
+            "ag95_right_proximal_joint",
+            "ag95_left_proximal_joint",
         ):
             joint = self.model.joint(name)
             self.data.qpos[joint.qposadr[0]] = target
             self.data.qvel[self.model.jnt_dofadr[joint.id]] = 0.0
-
-        # A MuJoCo connect equality represents a revolute pin (three
-        # translational constraints).  It is intentionally not a gear: once
-        # the driven outer-knuckle angle is chosen, solve the two passive
-        # hinge angles so both local representations of the *outermost* pin
-        # coincide.  This is FK for the physical four-bar, not an appearance
-        # only joint copy.  Solving before the normal physics step also keeps
-        # the visual/collision geometry coherent during teleoperation.
-        for side in ("right", "left"):
-            finger_joint = self.model.joint(f"ag95_{side}_finger_joint")
-            inner_joint = self.model.joint(f"ag95_{side}_inner_joint")
-            finger_addr = finger_joint.qposadr[0]
-            inner_addr = inner_joint.qposadr[0]
-
-            def residual() -> np.ndarray:
-                mujoco.mj_forward(self.model, self.data)
-                return (
-                    self.data.site(f"ag95_{side}_rod_outer_pin").xpos
-                    - self.data.site(f"ag95_{side}_finger_outer_pin").xpos
-                )
-
-            # The two passive angles are not unique for a point-to-point
-            # connection.  Seed Newton from the preceding (open/half/closed)
-            # pose and use a damped least-squares update to stay on AG95's
-            # intended branch of the four-bar.
-            for _ in range(80):
-                error = residual()
-                # The XML mesh / fixed-angle literals are rounded at the
-                # nanometre level; 1 µm is far below a physical pin clearance
-                # and prevents meaningless iterations around the exact open
-                # pose.
-                if np.linalg.norm(error) < 1e-6:
-                    break
-                jacobian = np.empty((3, 2), dtype=np.float64)
-                for column, address in enumerate((finger_addr, inner_addr)):
-                    original = self.data.qpos[address]
-                    self.data.qpos[address] = original + 1e-5
-                    jacobian[:, column] = (residual() - error) / 1e-5
-                    self.data.qpos[address] = original
-                delta = np.linalg.solve(
-                    jacobian.T @ jacobian + 1e-6 * np.eye(2),
-                    -jacobian.T @ error,
-                )
-                delta = np.clip(delta, -0.08, 0.08)
-                self.data.qpos[finger_addr] = np.clip(
-                    self.data.qpos[finger_addr] + delta[0], -np.pi, np.pi
-                )
-                self.data.qpos[inner_addr] = np.clip(
-                    self.data.qpos[inner_addr] + delta[1], -np.pi, np.pi
-                )
-            else:
-                raise RuntimeError(f"AG95 {side} four-bar FK did not converge")
-            self.data.qvel[self.model.jnt_dofadr[finger_joint.id]] = 0.0
-            self.data.qvel[self.model.jnt_dofadr[inner_joint.id]] = 0.0
         self.data.ctrl[self.gripper_actuator_id] = closedness * 255.0
-        self.sync_ag95_reference_sites()
         mujoco.mj_forward(self.model, self.data)
 
     def gripper_pinch_position(self) -> np.ndarray:
