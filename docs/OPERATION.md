@@ -76,12 +76,17 @@ MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp
 MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp --descend
 ```
 
-仅当前两级均成功后，才可尝试 MuJoCo 接触式闭合与抬起：
+当前两级均成功后，可运行闭合与抬起的**软件流程调试**：
 
 ```bash
 MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp \
     --descend --use-candidate-orientation --close-lift
 ```
+
+> 当前水果场景的 AG95 外层插销/四连杆和 collision 几何尚未可信验收。此命令只能检查
+> 候选、IK、轨迹和 MuJoCo 流程，不能据此宣称夹持物理、夹口宽度或真机可迁移性正确；也不得
+> 用它作为真机执行依据。机构问题和后续验收门槛见
+> [水果规划交接](../planning/HANDOVER_FRUIT_PLANNING.md#ag95当前小问题与处理边界)。
 
 查看前五个通过场景点云和 MuJoCo 轨迹碰撞门的 GraspNet 姿态（全程张开夹爪）可运行：
 
@@ -89,7 +94,7 @@ MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp \
 python -m planning.sim_graspnet_top5_review --viewer --hold-seconds 3
 ```
 
-完整仿真链路使用 MuJoCo 真实接触，不会把香蕉运动学附着到夹爪：
+可运行完整的候选—预抓取—下探—闭合—抬升—转运—释放**流程骨架**：
 
 ```bash
 MUJOCO_GL=egl python -m planning.sim_graspnet_pick_place --viewer
@@ -98,13 +103,32 @@ MUJOCO_GL=egl python -m planning.sim_graspnet_pick_place --viewer
 可视化默认以半速播放、每次末端最多移动 1 cm。想更慢观察可附加
 `--playback-rate 0.25 --cartesian-step-m 0.005`；`--playback-rate 1.0` 为实时。
 
-在尝试抓取前，可先独立目视确认水果规划场景中的物理 AG95：
+该脚本不把香蕉运动学附着到夹爪；但 AG95 机构未验收时，其输出只用于执行流程与失败恢复调试。
+在机构验收前，`physical_grasp` / `pick_place=SUCCESS` 都不能作为真实夹取成功率或真机前置条件。
+
+在尝试闭合流程前，可先目视确认水果规划场景当前的 AG95 **视觉装配**：
 
 ```bash
 python -m planning.inspect_ag95_physical --hold-seconds 2
 ```
 
-黄色点是同源 collision mesh 的左右指垫中心，紫色点是实时中点 TCP。这个检查不连接任何真机设备。
+当前模型中的点仅是视觉参考，不应解读为已验证的物理指垫中心或 TCP。这个检查不连接任何真机设备。
+
+### 水果规划当前边界与推荐顺序
+
+当前运行中的盒中心、香蕉位置、奖励和成功标签仍部分读取 MuJoCo 真值；因此目前完成的是
+“感知候选 + 规划流程”基线，尚非可部署的感知决策执行闭环。不要将固定的
+`TARGET_BIN_CENTER_XY` 或物体 free-joint 位姿直接带入真机代码。
+
+推荐操作顺序：
+
+1. 先运行 RGB-D 识别、预抓取、下探和前五候选回放，确认相机、候选、坐标变换和无碰撞路径。
+2. 闭合/抬升/放置脚本仅记录为流程调试，不用于评估 AG95 或真机抓取。
+3. 后续先完成香蕉 A4 随机化与其他水果扩展；再以相机检测到的盒位姿替换执行路径中的盒子真值；
+   最后才开展多环境关节残差 RL 与 SmolVLA 保守微调。
+
+完整状态、AG95 验收要求、感知替换点和 RL/SmolVLA 的交接顺序见
+[水果规划交接](../planning/HANDOVER_FRUIT_PLANNING.md)。
 
 ### AG95 几何安装检查
 

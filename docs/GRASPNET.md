@@ -124,16 +124,17 @@ MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp --descend
 
 必须同时出现 `pregrasp_dry_run=REACHED` 和 `descent_dry_run=REACHED`，才允许进入闭合设计。
 
-第三级才首次允许仿真闭合与抬起，且必须显式传入两个开关：
+第三级可运行仿真闭合与抬起的**流程调试**，且必须显式传入两个开关：
 
 ```bash
 MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp \
     --descend --use-candidate-orientation --close-lift
 ```
 
-这里使用的是 MuJoCo 的真实接触，不使用旧控制器的“运动学附着”捷径。只有
-`grasp_lift=SUCCESS`（香蕉相对闭合前上升至少 2 cm，且仍距夹爪 pinch 不超过 6 cm）才可进入
-搬运和放置阶段；失败时停止，不执行搬运。
+这里不使用旧控制器的“运动学附着”捷径。`grasp_lift=SUCCESS` 仅表示当前 MuJoCo 模型中
+香蕉相对闭合前上升至少 2 cm、且仍距夹爪 pinch 不超过 6 cm；它不是 AG95 接触或真机夹持的
+验收结果。当前 AG95 外层插销/四连杆与 collision 几何仍待独立验收，因此失败时停止，不应因
+成功输出而进入真机或宣称模型可信。
 
 `--use-candidate-orientation` 不是装饰选项：GraspNet 的旋转矩阵第一列是接近方向、第二列是
 开口方向。脚本将其转换到 AG95 的“jaw-closing / height / tool-forward”坐标约定，并用 6-D IK
@@ -175,20 +176,19 @@ AG95 提前碰香蕉，都会输出 `REJECTED trajectory_collision=...` 并由�
 
 ## 仿真完整抓取、抬起与放置
 
-完整链路为：安全候选 → 定向预抓取 → 下探 → 闭合 → 真实接触抬起 → 高空转运 → 白盒内释放 → 垂直撤回。
-水果场景使用 AG95 开源描述包的编译期固定运动学链和同源 collision mesh；详见
-`models/ag95_vendor/LICENSE.apache-2.0`。脚本不会运动学附着香蕉：只有闭合后香蕉真实上升至少
-2 cm、且仍接近 `gripper_pinch` 才会进入转运。未完成 AG95—GraspNet 位姿/夹口标定时，这通常会
-输出 `physical_grasp=FAILED` 并安全停止，而不是宣称抓取或放置成功。
+完整链路为：安全候选 → 定向预抓取 → 下探 → 闭合 → 抬升 → 高空转运 → 白盒内释放 → 垂直撤回。
+它当前是软件流程骨架：脚本不会运动学附着香蕉，只有闭合后香蕉上升至少 2 cm 且仍接近
+`gripper_pinch` 才继续；但水果场景的 AG95 仍是未验收的视觉/运动学近似，不能将结果称为可信
+接触、正确夹口或 sim-to-real 成功率。
 
-`gripper_pinch` 不再是写死在夹爪基座上的点，而是每个物理步都由左右 AG95 指垫 collision mesh
-中心计算出的中点；候选姿态也以该真实工具坐标系对齐。可先单独检查左右指垫是否张开、半闭、闭合：
+`gripper_pinch` 目前是当前视觉装配定义的工具参考点，并非已由物理指垫和插销机构验证的 TCP。
+可先单独检查当前视觉装配的开、半开、闭合：
 
 ```bash
 python -m planning.inspect_ag95_physical --hold-seconds 2
 ```
 
-该窗口是纯 MuJoCo，不会连接真机。屏幕中的黄色点为两侧实际指垫中心，紫色点为其物理中点。
+该窗口是纯 MuJoCo，不会连接真机。屏幕中的点用于当前装配调试，不代表已验证的实际指垫中心。
 
 ```bash
 MUJOCO_GL=egl python -m planning.sim_graspnet_pick_place --viewer
@@ -199,10 +199,13 @@ MUJOCO_GL=egl python -m planning.sim_graspnet_pick_place --viewer
 限速；`--cartesian-step-m 0.005` 可进一步让轨迹更细。无 `--viewer` 的批量验证不会等待。
 
 转运使用 `z=0.90 m` 的两段高空通道，再下降至白盒内 `z=0.76 m` 释放，避免在低位横扫盒壁。
-每个候选从干净场景开始；默认按“质量−末端变化代价”排序尝试最多五个，任何碰撞、不可达、物理抓取
-失败或放置失败都会转向下一个候选。只有 `pick_place=SUCCESS; mode=PHYSICAL_CONTACT` 才说明一次
-仿真物理抓取和放置均通过；这仍不替代真机 TCP、夹口与力控标定。
+每个候选从干净场景开始；默认按“质量−末端变化代价”排序尝试最多五个，任何碰撞、不可达、抬升
+失败或放置失败都会转向下一个候选。`pick_place=SUCCESS` 只表示当前软件流程在该近似模型内完成，
+不表示仿真物理抓取可信，更不替代真机 TCP、夹口、力控和 AG95 机构标定。
 
 当前入口严格拒绝直线 IK 插补中任何白盒接触；这不是用来绕过碰撞的执行器。若所有候选在预抓取前
 均被拒绝，下一步是接入 OMPL 生成关节空间无碰撞路径（含中间观察/抬升路点），再沿路径逐点复用
 相同的 MuJoCo 接触门，而不能删除或放宽碰撞检测。
+
+水果随机化、其他水果、盒子真值到感知的替换、AG95 后续验收以及残差 RL / SmolVLA 推进顺序见
+[水果规划交接](../planning/HANDOVER_FRUIT_PLANNING.md)。
