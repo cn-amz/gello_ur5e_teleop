@@ -49,7 +49,7 @@ def run(args: argparse.Namespace) -> None:
             while time.monotonic() < deadline and viewer.is_running():
                 viewer.sync()
                 time.sleep(env.model.opt.timestep / args.playback_rate)
-            master_joint = env.model.joint("ag95_right_knuckle")
+            master_joint = env.model.joint("ag95_right_outer_knuckle_joint")
             master_angle = env.data.qpos[master_joint.qposadr[0]]
             print(
                 f"{label}: visual master-joint angle={np.degrees(master_angle):.1f} deg"
