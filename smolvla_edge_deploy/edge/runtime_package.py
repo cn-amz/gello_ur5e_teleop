@@ -28,6 +28,8 @@ INFERENCE_FIELDS = (
     "raw_action_chunk",
     "fixed_diffusion_noise_seed",
     "fixed_diffusion_noise_seed_valid",
+    "rtc_used",
+    "inference_delay_steps",
     "image_enqueued",
     "cam1_image_path",
     "cam2_image_path",
@@ -167,6 +169,10 @@ class RuntimePackageRecorder:
             ),
             "raw_action_chunk": np.asarray(result.chunk, dtype=np.float32).copy(),
             "fixed_diffusion_noise_seed": result.fixed_diffusion_noise_seed,
+            "rtc_used": bool(getattr(result, "rtc_used", False)),
+            "inference_delay_steps": int(
+                getattr(result, "inference_delay_steps", 0)
+            ),
             "image_enqueued": bool(image_enqueued),
         }
         try:
@@ -331,6 +337,10 @@ class RuntimePackageRecorder:
             ),
             "fixed_diffusion_noise_seed": _int_or_default(seed),
             "fixed_diffusion_noise_seed_valid": seed is not None,
+            "rtc_used": bool(payload.get("rtc_used", False)),
+            "inference_delay_steps": _int_or_default(
+                payload.get("inference_delay_steps")
+            ),
             "image_enqueued": bool(payload.get("image_enqueued", False)),
             "cam1_image_path": f"frames/cam1/{request_id}.jpg",
             "cam2_image_path": f"frames/cam2/{request_id}.jpg",
@@ -369,9 +379,9 @@ class RuntimePackageRecorder:
         scalar_ints = {
             "request_id", "observed_ns", "requested_ns", "cam1_captured_ns",
             "cam2_captured_ns", "started_ns", "finished_ns", "dispatch_ns",
-            "fixed_diffusion_noise_seed",
+            "fixed_diffusion_noise_seed", "inference_delay_steps",
         }
-        bools = {"fixed_diffusion_noise_seed_valid", "image_enqueued"}
+        bools = {"fixed_diffusion_noise_seed_valid", "image_enqueued", "rtc_used"}
         shapes = {"input_state": (7,), "raw_action_chunk": (50, 7)}
         return self._rows_to_arrays(
             self._inference_rows, INFERENCE_FIELDS, scalar_ints, bools, shapes

@@ -18,10 +18,10 @@ AG95_REFERENCE_SITES = ("ag95_pinch", "gripper_pinch")
 
 
 def contact_points(model: mujoco.MjModel, data: mujoco.MjData) -> tuple[np.ndarray, np.ndarray]:
-    """Return the world centres of the two physical AG95 pad collision meshes."""
+    """Return the world centres of the two vendor fingertip contact surfaces."""
     return (
-        data.geom(AG95_LEFT_PAD_GEOM).xpos.copy(),
-        data.geom(AG95_RIGHT_PAD_GEOM).xpos.copy(),
+        data.site("ag95_left_tip").xpos.copy(),
+        data.site("ag95_right_tip").xpos.copy(),
     )
 
 
@@ -48,8 +48,9 @@ def tool_rotation(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
     midpoint = (left + right) * 0.5
     x_axis = left - right
     x_axis /= np.linalg.norm(x_axis)
-    base = data.body(AG95_BASE_BODY)
-    z_axis = midpoint - base.xpos
+    left_pad_z = data.body("ag95_left_finger_pad").xmat.reshape(3, 3)[:, 2]
+    right_pad_z = data.body("ag95_right_finger_pad").xmat.reshape(3, 3)[:, 2]
+    z_axis = left_pad_z + right_pad_z
     z_axis -= x_axis * np.dot(x_axis, z_axis)
     z_axis /= np.linalg.norm(z_axis)
     y_axis = np.cross(z_axis, x_axis)

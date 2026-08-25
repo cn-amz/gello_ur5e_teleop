@@ -1,6 +1,60 @@
 # 水果抓取规划交接
 
-更新时间：2026-08-13。本文只描述当前水果规划基线、已知限制与下一步工作顺序；不改变现有场景、夹爪或训练代码。
+更新时间：2026-08-17。本文只描述当前水果规划基线、已知限制与下一步工作顺序；不改变现有场景、夹爪或训练代码。
+
+> ⚠️ 若你是来接手「AG95 物理夹住香蕉（physical_grasp=REACHED）」：**先读本页的 2026-08-17 最新状态和当前可用基线**。文末「AG95『物理抓取香蕉』专项调试记录」只保留早期失败模式和探针数据；其中部分模型文件与参数已经过时，不能覆盖顶部的当前状态。
+
+## 2026-08-13 后续复核：缺失内连杆已补齐
+
+- 已从 `ian-chuang/dh_ag95_gripper_ros2` 的 `dh_ag95_macro.xacro` 对照供应商机构；其中
+  `inner_knuckle_to_finger_joint` 明确是闭合运动链的第二销点。水果场景现包含
+  `models/ag95_vendor_closed_loop.xml`，左右两侧都有真实 `inner_knuckle` link，并用 MuJoCo
+  `connect` equality 恢复 Xacro 中只能用 SDF 表达的闭环销。
+- 六个关节共享一个开度坐标。`planning.test_ag95_physical` 已覆盖 0/25/50/75/100% 开度，左右
+  两组闭环销点误差均小于 `1e-7 m`，两块指垫在全行程保持平行；开口中心距约从 106.7 mm
+  收至 13.2 mm。
+- 旧的“香蕉抬起”会误报：刚性位置驱动夹爪会先后撞击两侧并把轻质胶囊弹出，香蕉靠初速度短暂
+  跟随，抬升后实际已无指垫接触。现成功判据必须先检测左右指垫接触，并在接触后锁定开度。
+- 为避免位置驱动闭环继续向物体注入数值能量，双侧接触会启用**接触验证的运输约束**，张开即解除。
+  终端模式为 `CONTACT_VALIDATED_CONSTRAINT`。它解决仿真流程稳定性，但不是纯接触动力学或真机
+  力控验收，不能再沿用旧文档中“不会硬附着”的描述。
+- 按 `docs/GRASPNET.md` 的独立 GraspNet 环境运行完整流程，seed 0/1/2/3 均在第一个候选完成抓取、
+  0.2627 m 抬升、转运和入盒；`contact_stop_q=0.6173–0.6175`，香蕉到夹持中心约 7.9 mm。
+
+文末旧专项记录保留为失败历史，其中关于“仍使用旧 AG95、没有内连杆、禁止任何运输约束”的结论
+已经过时；后续判断以本节和当前代码为准。
+
+## 2026-08-17 最新状态：显示基线已恢复，准备进入随机化与训练
+
+- 当前水果场景仍使用 `models/ag95_vendor_closed_loop.xml`，末端位姿、左右指垫平行度和闭环销点
+  均通过现有物理回归检查。完整命令
+  `MUJOCO_GL=egl python -m planning.sim_graspnet_pick_place --viewer` 已验证输出
+  `pick_place=SUCCESS`，香蕉抬升约 `0.2624 m`。
+- 之前 viewer 中只显示“碰撞球”的根因已经定位：XML 的网格几何写了 `mesh="..."`，但没有显式
+  写 `type="mesh"`，MuJoCo 编译后按默认类型解释成 `mjGEOM_SPHERE`。当前所有 AG95 可视网格
+  和金属碰撞网格已显式标注 `type="mesh"`，离屏 EGL 渲染已能看到夹爪本体、手指和内限位连杆。
+- 该显示修复目前只作为可运行基线，不代表供应商 CAD、碰撞网格和真实 AG95 尺寸已经完成最终
+  验收。当前末端结果正确，但后续仍需单独做 CAD/实物测量、碰撞体和摩擦参数校准；不要把当前
+  `CONTACT_VALIDATED_CONSTRAINT` 成功率直接当成纯摩擦动力学或 sim-to-real 指标。
+- `planning/test_ag95_physical.py` 新增了 `mjGEOM_MESH` 回归断言，防止后续再次把网格误编译为球体。
+
+### 后续训练推进约定
+
+先冻结上述香蕉单物体基线，再按以下顺序推进：
+
+1. 扩展可复现域随机化，逐 episode 保存 seed、实际随机参数和失败原因；第一阶段只随机香蕉，不
+   同时加入多种水果或干扰物。
+2. 建立统一 episode 记录：双 RGB、腕部深度、相机标定、关节状态、GraspNet 候选、规划动作、
+   关爪/抬升/入盒结果及接触信息，并保持 `SessionRecorder → LeRobot` 兼容。
+3. 先用传统规划器作为教师，在多 MuJoCo 环境中训练受限关节残差策略；残差必须经过关节、碰撞、
+   速度和工作空间安全门禁，不能绕过 `SafetyFilter`。
+4. 训练和数据标签中明确区分 `CONTACT_VALIDATED_CONSTRAINT` 辅助成功与纯接触动力学成功，避免
+   大模型学习到仿真运输约束这一特权机制。
+5. 在随机化仿真和离线回放稳定后，再将成功 rollout、遥操作片段和人工纠偏数据用于已有
+   SmolVLA checkpoint 的保守微调；真机阶段先采集，后做离线/批量 RL，不进行无约束在线探索。
+
+验收重点：固定 seed 可重放、未见随机域成功率提升且碰撞率不增加；所有训练样本可追溯到场景参数、
+感知输入、候选抓取、最终动作和任务结果。
 
 ## 当前可用基线
 
@@ -8,22 +62,27 @@
 - 任务几何的唯一配置源是 `planning/fruit_task.py`。香蕉 A4 随机域中心在 `(0.250, -0.450)` m，目标盒中心是其关于 `x=0` 的镜像；A4 内部尺寸为 `210 × 297` mm。
 - 确定性起点为了让腕部相机看见香蕉，将香蕉置于 `(0.08, -0.45)` m；启用 `domain_randomization=True` 后，香蕉会在右侧 A4 域内随机化。
 - 腕部 RGB-D 已能生成香蕉目标点云，预训练 GraspNet 能产生候选抓取，且候选已经过目标邻近、GraspNet 碰撞、预抓取路径碰撞和“质量减运动距离”排序。相关入口：`planning/sim_graspnet_pregrasp.py`、`planning/sim_graspnet_top5_review.py`。
-- `planning/sim_graspnet_pick_place.py` 已有“候选 → 预抓取 → 下探 → 关爪 → 抬升 → 高位转运 → 入盒 → 松爪”的仿真执行骨架。它不会硬附着香蕉；只有检测到香蕉随夹爪抬升才继续转运。
+- `planning/sim_graspnet_pick_place.py` 已有“候选 → 预抓取 → 下探 → 关爪 → 抬升 → 高位转运 → 入盒 → 松爪”的仿真执行骨架。它要求先检测左右指垫接触，再启用仿真运输约束；张开后解除。
 - SmolVLA 契约保持为 7 维：`[q0, q1, q2, q3, q4, q5, gripper_closedness]`。其视觉输入仍应为腕部 RGB + 外置 RGB；深度只能供传统感知/抓取规划使用，不加入 SmolVLA 输入维度。
 
-## AG95：当前小问题与处理边界
+## AG95：当前模型与处理边界
 
-当前水果场景使用 `models/ag95.xml` 的旧视觉机构。已回退到此前版本；本轮没有把实验性的独立检查器或标准 AG95 vendor 网格替换进水果场景。
+水果场景现使用 `models/ag95_vendor_closed_loop.xml`。供应商 outer knuckle、finger、inner knuckle
+和 pad 网格均已装入；每侧缺失的内限位连杆通过第二销点 `connect` 闭合。六关节联动测试证明闭环
+销点重合且指垫全程平行。
 
-已知问题是：外层插销/连杆与当前可视夹爪网格的层级和闭合运动仍未可信验证。当前 XML 虽有 rod–distal 的 `connect` 约束，但手指、曲柄和连杆的驱动角是同步设置的，因此不能证明真实 AG95 的外层双端插销四连杆，也不能保证夹持面在整个闭合过程都平行。
+当前边界：
 
-因此：
+- 机构几何/FK 可用于相机、TCP、预抓取、轨迹碰撞和夹口检查，但尺寸仍须与手中实物复测。
+- 水果只与两块柔顺指垫碰撞；金属连杆仍参与桌面/白盒碰撞，但排除与香蕉的二次碰撞。
+- 稳定搬运依赖左右指垫接触触发的运输约束，因此不能把结果当作纯 MuJoCo 摩擦抓取、力控或
+  sim-to-real 成功率。真机前仍需标定 TCP、实际闭合宽度、指垫摩擦和夹持力。
+- 可视 mesh 必须保留显式 `type="mesh"`；仅检查 `geom_dataid >= 0` 不足以证明 viewer 会渲染网格。
+  当前显示已恢复，但网格外形/碰撞体仍按“待 CAD/实物复核”处理。
+- 可用 `python -m planning.inspect_ag95_physical` 查看机构，用
+  `MUJOCO_GL=egl python -m planning.test_ag95_physical` 验证闭环和平行度。
 
-- 当前 AG95 可用于相机、预抓取位姿、运动规划和查看候选；不能作为“已标定的真实夹爪动力学/接触模型”。
-- 不要用“香蕉被夹住”来验证机构，直到下述独立验收通过；也不要靠物体焊接、刚性附着或视觉伪装掩盖问题。
-- 后续应先找到与当前 AG95 实物和网格一致的官方 CAD/URDF/SDF，再单独建立夹爪检查场景。每侧必须显式验收：两个基座销、外侧连杆两端销、手指端销的位置一致；开/半开/闭合时两夹持面平行；视觉网格与 collision mesh 对齐。通过后再替换水果场景，并重跑 GraspNet 轨迹碰撞和接触抓取。
-
-相关历史便于回溯：当前已回到 `77b1f2d` 基线；后续错误的夹爪重构已由回退提交保留，不应恢复或 cherry-pick。
+`77b1f2d` 及旧 `models/ag95_fruit_pick.xml` 仅供失败历史回溯，不应恢复或 cherry-pick 到当前水果场景。
 
 ## 当前特权信息
 
@@ -116,7 +175,96 @@ MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp
 # 查看前五个候选的预抓取/下探，夹爪保持打开
 python -m planning.sim_graspnet_top5_review --viewer --hold-seconds 3
 
-# 当前抓取—放置执行骨架；AG95 未验收前仅作流程调试
+# 当前抓取—放置执行骨架；当前可作为随机化前的确定性基线
 python -m planning.sim_graspnet_pick_place --viewer
 ```
 
+---
+
+# 附：AG95「物理抓取香蕉」专项调试记录（2026-08-13 历史记录）
+
+> 本节保留早期从「所有动作都抓不上」调试到「夹得住但抬不起来/close 就滚走」的实测记录，供追溯失败模式。**上一节所有「下一步」均未做**；其中提到的 `models/ag95_fruit_pick.xml`、旧 AG95 和“当前水果场景已切换”的描述属于历史快照，不应覆盖本文顶部的 2026-08-17 当前状态。
+
+## 验收目标
+
+`physical_grasp = REACHED`，即 `sim_graspnet_pick_place.py` 里 `execute_candidate` 的 close→lift 后：
+
+- `banana_lifted`：香蕉 z 抬升 ≥ `min_lift_distance`(0.02)；
+- `banana_near_pinch`：香蕉到夹爪 pinch ≤ `grasp_distance`(0.08)。
+
+也就是香蕉必须被两块 pad **真夹住**并随夹爪抬升，不能靠焊接/附着/视觉伪装。
+
+## 已落盘的改动（相对 77b1f2d 基线）
+
+1. **`models/ag95_fruit_pick.xml`**（水果场景专用，复制自 `ag95.xml` + 两块指尖碰撞 pad，`scenes/scene_desktop_fruit_pick_place.xml:16` 已 include）：
+   - pad：`type="box" size="0.006 0.02 0.012"`，local pos `(0.010, 0, 0.0163)`，`quat="0.9472 0 0.3206 0"`（全闭时面垂直）；
+   - pad 接触：`condim="3" solref="0.05 1" solimp="0.95 0.99 0.001" friction="1.2"`（软接触，模拟橡胶指尖）；
+   - 四连杆 `connect` 闭合约束：`solref="0.003 1"`（必须硬，否则默认软约束让插销分离、出现虚假 29.8mm 全闭间隙）；
+   - `gripper_fingers` 执行器：`forcerange="-8 8"`（±2 无夹紧力、±20 过冲挤飞香蕉）。
+2. **`planning/pick_place_env.py` `__init__`（模型加载后）**：对 4 个夹爪关节设硬限位 `jnt_solref=[0.004,1]`、`jnt_solimp[0:3]=[0.9,0.95,0.001]`。**注意：XML `<joint solref=...>` 在本 MuJoCo 版本会 schema 报错，只能在代码里设**（`pick_place_env.py:145-155`）。
+
+## 关键绑定/坑（务必先读）
+
+- `m.geom_pos`/`m.geom_quat` 写入是分离副本，**不会同步到 C 模型**；只有 XML 烘焙的 quat 和 `data.qpos` 写入会同步，`mj_forward`/`mj_step` 会从 qpos 重算 `geom_xpos`。
+- `env.step`（`cartesian_delta` 模式）**每个子步都把夹爪闭合度瞬移**到 `ctrl/255`（`_set_visual_ag95_closedness` 把 4 个关节 qpos 置为 `0.6524·c`）。所以「全闭」是**运动学强制**，不是力矩控制。
+- `close_gripper_and_hold` = 25×`env.step([0,0,0,1.0])` + `settle_ag95_gripper(255.0)`（瞬移一次）。
+- `trajectory_collision_guard`（`sim_graspnet_pregrasp.py:331`）：**open 阶段禁止 ag95↔banana 接触**；close/lift 阶段允许 ag95↔banana、禁止 ag95↔table/bin；禁止 ag95 自碰撞。匹配 body 名 `{"table","bin"}`（几何名是 `table_top`，body 是 `table`）。
+- 候选筛选有 `PINCH_Z_MIN_M=0.625 / PINCH_Z_MAX_M=0.655`（`sim_graspnet_pregrasp.py:45-46`）：**管道不会尝试 pinch z < 0.625**。
+
+## 机构几何关键数据（纯 FK，c=1）
+
+- 全闭时 pad 内面间隙 vs pad 安装 local-x `lx`：`0.015→40.3mm`、`0.012→35.6`、`0.010→32.4`、`0.008→29.2`；打开间隙 ≥115mm。香蕉 34mm → **lx 必须 ≤ ~0.010 才真夹得住**（当前 0.010，两侧各 0.8mm 干涉）。
+- pads 相对 pinch site 的 world z：**开 +20mm、全闭 +13mm**（实测多组一致）；闭合中途还有 ~6mm 瞬态下探（把 pads 拉到比全闭位更低）。
+- pad world z 与 local z 映射（全闭姿态）：`Δworld_z ≈ -0.693·Δlocal_z`。
+
+## 香蕉几何（`scenes/scene_desktop_fruit_pick_place.xml:77-89`）
+
+- body `pos=(0.08,-0.45,0.655)`、`quat` rot_z 90°；落到桌面后 body z=0.624。
+- 3 个 capsule `size=0.017`、`friction="1.2 0.01 0.001"`、`mass=0.12kg`。
+- **中间直段 capsule 轴线在 body 系 local z=0.008 → world z = 0.624+0.008 = 0.632（香蕉真正的中心轴高度，不是 body 的 0.624！）**。直段跨 world y[-0.476,-0.420]；两侧是斜 cap，接触斜 cap 会把香蕉往 ±y 顶走。
+
+## 失败模式（按发现顺序，全部实测）
+
+1. 全闭合 pads 蹭桌 → guard REJECT。修复：pad local z `0.025→0.0163`（world +6mm）。
+2. GraspNet 候选姿态使 pads y 向不对称（开缝 ~4mm）→ 香蕉被顶走。修复：用 home 旋转 `rot=[[-1,0,0],[0,1,0],[0,0,-1]]`（x 对称闭合），pinch 吸附香蕉中心。
+3. 执行器 ±20 太强，把关节推到 ~0.74（越过 0.6524 限位）→ pads 过闭到 ~3mm → 抬升中挤飞香蕉。修复：±8 + 硬限位。
+4. 硬 connect 后全闭间隙暴露为 40.3mm（lx=0.015）> 香蕉 34mm → 根本夹不住。修复：lx 收窄。
+5. lx=0.008（29.2mm）：close 夹持建立（padN 5-25N），但抬升中过闭把香蕉挤掉。
+6. pads 软接触（solref 0.05）：静止时对称夹住（8 触点，padN 7-17.5N），但 260mm 抬升每子步强制全闭 → pads 过闭到 1mm → 香蕉滑脱。
+7. 硬限位 + lx=0.010（32.4mm）+ 软 pads：close 不再过闭，但香蕉**在 close 中被挤出**（滑到 [0.148,-0.414]）。定位：pads 全闭 z≈0.644，比香蕉轴 0.632 高 12mm → 接触角 `sin⁻¹(12/17)=45°`，强烈下压 → 香蕉沿长度方向喷出。
+8. pinch 降到 0.619（想抓在轴线上）：close REJECTED——pads 闭合中途下探到 z=0.626（底 0.614 < 桌面 0.615）蹭桌。
+9. pinch 0.625（管道下限）：close OK，但香蕉在 close 中被挤到 [-0.078,-0.418]（向左前滚走），padN 空。原因：pads 全闭仍在 z≈0.638，比轴高 6mm（20°），下压滚动矩仍在。
+
+## 根本矛盾
+
+香蕉中心轴 z=0.632 太低；pads（半高 0.012，装在 distal body local z=0.0163，全闭时比 pinch site 高 13mm）够不到轴心：
+
+- 要清桌（pad 底 > 0.615，且含 ~6mm 瞬态下探），pads 最低只能到 z≈0.633；
+- 要夹在轴心（z=0.632，水平力、不滚），pads 必须到 0.632；
+- 两者只差 ~1mm，且**任何 >0 的轴距偏差都会给香蕉一个滚动矩**，把它沿长度方向顶出去。
+
+## 下一步建议（按成功率排序）
+
+**路径 A（推荐，改动最小、理论上闭环）：垫片变薄 + 垫片下移，让 pads 全闭时正好抓在香蕉轴线 0.632。**
+1. pad `size` 半高 `0.012 → 0.006`（薄一半，桌距余量 +6mm）；
+2. pad local z `0.0163 → 0.025`（world 下移 ~6mm，`Δworld≈-0.693·Δlocal`），此时全闭 pads 到 ~0.632；
+3. pinch 保持 0.625（管道下限）或经 FK 精确标定后取 0.619-0.625；
+4. 保留：lx=0.010、软 pads、硬限位、±8、home rot、pinch 吸附香蕉中心。
+   预计：全闭 pad 底 = 0.632-0.006 = 0.626，即使瞬态下探 6mm 也仍 >0.615；接触在轴线 → 水平挤压 → 摩擦（μ=1.2）hold 0.12kg 香蕉。
+   注意：改完先用纯 FK 标定「pinch z ↔ pads 全闭 z」与「瞬态下探幅度」，再跑 `probe_reallift.py`。
+
+**路径 B（最稳、工作量大）：给 pads 加「C 形兜」**——每块 pad 内侧加底沿 + 两侧挡边（各一个小 box），香蕉塞进兜里沿长度方向也出不去，即使挤压点略高于轴线也不怕。接近时兜朝外（打开态）不碰香蕉即可（open 阶段 guard 禁 ag95↔banana，兜必须缩在 pad 面内）。这是真 AG95 指尖的形态。
+
+**路径 C（验证性）：接受 6mm 轴距（20°）但消除滚动矩**——把夹持点放到香蕉下方（pad 下沿略低于轴线），让下压力压到桌面上而不是让香蕉滚。等价于把 pad 再调低、底沿贴近桌面，需精确控制不蹭桌。
+
+## 调试探针（均在 /tmp）
+
+- `probe_reallift.py`：完整复刻 `execute_candidate` 的 close+settle+lift，带 tip/pads/banana/padN 接触力/table 接触打印。改 pinch z 用 `sed -i 's/0\.625/0.XXX/'`。
+- `probe_xtune.py`：纯 FK 扫 pad local-x → 全闭间隙。
+- `probe_fkiso.py`：隔离 FK 间隙是否依赖手臂姿态/香蕉存在。
+- `probe_qpos.py`：close+settle 后检查关节 qpos、pad 间隙、再瞬移/步进的漂移。
+- 运行：`MUJOCO_GL=egl PYTHONPATH=/home/kaly-guo/CodeSpcae/gello_teleop /media/kaly-guo/gello_data/envs/graspnet/bin/python /tmp/probe_reallift.py`
+
+## 仍需清理（旧会话遗留，未核实）
+
+- `pick_place_env.py` 中 `_pad_tilt_joints` 块可能已失效（曾尝试自由倾斜铰链被弃用），检查后可删除。

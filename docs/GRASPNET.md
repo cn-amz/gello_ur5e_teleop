@@ -131,10 +131,9 @@ MUJOCO_GL=egl python -m planning.sim_graspnet_pregrasp \
     --descend --use-candidate-orientation --close-lift
 ```
 
-这里不使用旧控制器的“运动学附着”捷径。`grasp_lift=SUCCESS` 仅表示当前 MuJoCo 模型中
-香蕉相对闭合前上升至少 2 cm、且仍距夹爪 pinch 不超过 6 cm；它不是 AG95 接触或真机夹持的
-验收结果。当前 AG95 外层插销/四连杆与 collision 几何仍待独立验收，因此失败时停止，不应因
-成功输出而进入真机或宣称模型可信。
+当前完整 AG95 四连杆会先检测左右物理指垫接触；只有两侧均命中后才启用仿真运输约束，张开即解除。
+`grasp_lift=SUCCESS` 因而表示“双侧接触已建立且约束搬运通过”，不是纯接触动力学、力控或真机夹持
+验收结果。失败时必须停止，不能因成功输出而进入真机或宣称 sim-to-real 已验证。
 
 `--use-candidate-orientation` 不是装饰选项：GraspNet 的旋转矩阵第一列是接近方向、第二列是
 开口方向。脚本将其转换到 AG95 的“jaw-closing / height / tool-forward”坐标约定，并用 6-D IK
@@ -177,18 +176,20 @@ AG95 提前碰香蕉，都会输出 `REJECTED trajectory_collision=...` 并由�
 ## 仿真完整抓取、抬起与放置
 
 完整链路为：安全候选 → 定向预抓取 → 下探 → 闭合 → 抬升 → 高空转运 → 白盒内释放 → 垂直撤回。
-它当前是软件流程骨架：脚本不会运动学附着香蕉，只有闭合后香蕉上升至少 2 cm 且仍接近
-`gripper_pinch` 才继续；但水果场景的 AG95 仍是未验收的视觉/运动学近似，不能将结果称为可信
-接触、正确夹口或 sim-to-real 成功率。
+水果场景现使用供应商网格和显式闭环的六关节 AG95。脚本只有在左右指垫接触均被检测到后才建立
+接触验证的运输约束，并且还要求香蕉上升至少 2 cm、仍接近 `gripper_pinch` 才继续。该约束用于
+抑制位置驱动刚性四连杆向轻质物体持续注入数值能量；它不是纯接触动力学、力控或 sim-to-real
+成功率。终端会明确输出 `mode=CONTACT_VALIDATED_CONSTRAINT`。
 
-`gripper_pinch` 目前是当前视觉装配定义的工具参考点，并非已由物理指垫和插销机构验证的 TCP。
-可先单独检查当前视觉装配的开、半开、闭合：
+`gripper_pinch` 每步同步到两块物理指垫中心。可先检查开、半开、闭合以及内连杆闭环：
 
 ```bash
 python -m planning.inspect_ag95_physical --hold-seconds 2
+MUJOCO_GL=egl python -m planning.test_ag95_physical
 ```
 
-该窗口是纯 MuJoCo，不会连接真机。屏幕中的点用于当前装配调试，不代表已验证的实际指垫中心。
+该窗口和测试均为纯 MuJoCo，不会连接真机。测试会覆盖开度范围内两侧闭环销点重合和指垫平行，
+但不替代实物尺寸、TCP、摩擦和力控标定。
 
 ```bash
 MUJOCO_GL=egl python -m planning.sim_graspnet_pick_place --viewer

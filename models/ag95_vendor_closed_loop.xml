@@ -1,0 +1,175 @@
+<mujoco model="dh_robotics_ag95_vendor_closed_loop">
+  <!--
+    AG95 linkage transcribed from ian-chuang/dh_ag95_gripper_ros2.
+
+    Unlike a plain URDF import, this model restores the loop-closing joint
+    described by inner_knuckle_to_finger_joint in the vendor Xacro.  MuJoCo
+    represents that second pin with one connect constraint per finger; the
+    inner knuckle is therefore a real two-pin limiting link, not decorative
+    geometry or an independently animated mimic mesh.
+  -->
+  <compiler angle="radian" eulerseq="XYZ" meshdir="../models" autolimits="true"/>
+
+  <asset>
+    <mesh name="ag95_vendor_base_visual" file="../models/ag95_vendor/visual/base_link.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_body_visual" file="../models/ag95_vendor/visual/gripper_body.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_outer_visual" file="../models/ag95_vendor/visual/outer_knuckle.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_inner_visual" file="../models/ag95_vendor/visual/inner_knuckle.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_finger_visual" file="../models/ag95_vendor/visual/finger.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_pad_visual" file="../models/ag95_vendor/visual/finger_pad.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_base_collision" file="../models/ag95_vendor/collision/base_link.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_body_collision" file="../models/ag95_vendor/collision/gripper_body.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_outer_collision" file="../models/ag95_vendor/collision/outer_knuckle.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_inner_collision" file="../models/ag95_vendor/collision/inner_knuckle.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_finger_collision" file="../models/ag95_vendor/collision/finger.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_vendor_pad_collision" file="../models/ag95_vendor/collision/finger_pad.stl" scale="0.001 0.001 0.001"/>
+  </asset>
+
+  <worldbody>
+    <!-- Runtime mounting reparents this root to wrist_3_link/attachment_site. -->
+    <body name="ag95_base_link">
+      <geom name="ag95_base_visual" type="mesh" mesh="ag95_vendor_base_visual"
+            rgba="0.68 0.71 0.76 1" contype="0" conaffinity="0" group="2"/>
+      <geom name="ag95_base_collision" type="mesh" mesh="ag95_vendor_base_collision"
+            contype="0" conaffinity="0" group="3"/>
+
+      <body name="ag95_body" pos="-0.0405 -0.0143 0.0147">
+        <geom name="ag95_body_visual" type="mesh" mesh="ag95_vendor_body_visual"
+              pos="0.0405 0.0143 -0.0147" rgba="0.38 0.41 0.46 1"
+              contype="0" conaffinity="0" group="2"/>
+        <geom name="ag95_body_collision" type="mesh" mesh="ag95_vendor_body_collision"
+              pos="0.0405 0.0143 -0.0147" contype="2" conaffinity="1" group="3"/>
+
+        <body name="ag95_left_outer_knuckle" pos="0.077173 0.00555 0.083636"
+              euler="0 -0.780005834 0">
+          <joint name="ag95_left_outer_knuckle_joint" type="hinge" axis="0 -1 0"
+                 range="0 0.93" damping="0.08"/>
+          <geom name="ag95_left_outer_visual" type="mesh" mesh="ag95_vendor_outer_visual"
+                pos="-0.036673 0.00875 -0.098336" rgba="0.72 0.74 0.78 1"
+                contype="0" conaffinity="0" group="2"/>
+          <geom name="ag95_left_outer_collision" type="mesh" mesh="ag95_vendor_outer_collision"
+                pos="-0.036673 0.00875 -0.098336" contype="2" conaffinity="1" group="3"/>
+          <body name="ag95_left_finger" pos="0.055 0 0" euler="0 0.780005834 0">
+            <!-- Opposite joint axis cancels the outer-knuckle rotation. -->
+            <joint name="ag95_left_finger_joint" type="hinge" axis="0 1 0"
+                   range="-0.01 0.94" damping="0.08"/>
+            <geom name="ag95_left_finger_visual" type="mesh" mesh="ag95_vendor_finger_visual"
+                  pos="-0.091673 0.00875 -0.098336" rgba="0.72 0.74 0.78 1"
+                  contype="0" conaffinity="0" group="2"/>
+            <geom name="ag95_left_finger_collision" type="mesh" mesh="ag95_vendor_finger_collision"
+                  pos="-0.091673 0.00875 -0.098336" contype="2" conaffinity="1" group="3"/>
+            <!-- SDF loop-joint pose is expressed in the child/finger frame. -->
+            <site name="ag95_left_finger_inner_pin" pos="-0.020673 0 0.007524"
+                  type="sphere" size="0.003" rgba="0 1 1 1" group="5"/>
+            <body name="ag95_left_finger_pad" pos="-0.021173 0.00875 0.022224">
+              <geom name="ag95_left_pad_visual" type="mesh" mesh="ag95_vendor_pad_visual"
+                    pos="-0.0705 0 -0.12056" rgba="0.90 0.91 0.94 1"
+                    contype="0" conaffinity="0" group="2"/>
+              <geom name="ag95_left_pad_collision" type="box" size="0.006 0.020 0.006"
+                    pos="-0.0012464 0 0.00743378" friction="0.001 0.001 0.001" priority="2"
+                    condim="4" solref="0.50 1" solimp="0.70 0.90 0.004"
+                    contype="2" conaffinity="1" group="3"/>
+              <site name="ag95_left_tip" pos="-0.0012464 0 0.00743378"
+                    type="sphere" size="0.004" rgba="1 0.8 0 1" group="5"/>
+            </body>
+          </body>
+        </body>
+
+        <body name="ag95_left_inner_knuckle" pos="0.0565 -0.0111 0.09116"
+              euler="0 0.790790493 0">
+          <joint name="ag95_left_inner_knuckle_joint" type="hinge" axis="0 -1 0"
+                 range="-0.01 0.94" damping="0.08"/>
+          <geom name="ag95_left_inner_visual" type="mesh" mesh="ag95_vendor_inner_visual"
+                pos="-0.016 0.0254 -0.10586" rgba="0.78 0.18 0.12 1"
+                contype="0" conaffinity="0" group="2"/>
+          <geom name="ag95_left_inner_collision" type="mesh" mesh="ag95_vendor_inner_collision"
+                pos="-0.016 0.0254 -0.10586" contype="2" conaffinity="1" group="3"/>
+          <!-- The corresponding second pin in the inner-link frame. -->
+          <site name="ag95_left_inner_pin" pos="0 0.01665 0.055"
+                type="sphere" size="0.003" rgba="1 0 0 1" group="5"/>
+        </body>
+
+        <body name="ag95_right_outer_knuckle" pos="0.003827 0.02305 0.083636"
+              euler="0 -0.780005834 3.141592654">
+          <joint name="ag95_right_outer_knuckle_joint" type="hinge" axis="0 -1 0"
+                 range="-0.01 0.94" damping="0.08"/>
+          <geom name="ag95_right_outer_visual" type="mesh" mesh="ag95_vendor_outer_visual"
+                pos="-0.036673 0.00875 -0.098336" rgba="0.72 0.74 0.78 1"
+                contype="0" conaffinity="0" group="2"/>
+          <geom name="ag95_right_outer_collision" type="mesh" mesh="ag95_vendor_outer_collision"
+                pos="-0.036673 0.00875 -0.098336" contype="2" conaffinity="1" group="3"/>
+          <body name="ag95_right_finger" pos="0.055 0 0" euler="0 0.780005834 0">
+            <joint name="ag95_right_finger_joint" type="hinge" axis="0 1 0"
+                   range="-0.01 0.94" damping="0.08"/>
+            <geom name="ag95_right_finger_visual" type="mesh" mesh="ag95_vendor_finger_visual"
+                  pos="-0.091673 0.00875 -0.098336" rgba="0.72 0.74 0.78 1"
+                  contype="0" conaffinity="0" group="2"/>
+            <geom name="ag95_right_finger_collision" type="mesh" mesh="ag95_vendor_finger_collision"
+                  pos="-0.091673 0.00875 -0.098336" contype="2" conaffinity="1" group="3"/>
+            <site name="ag95_right_finger_inner_pin" pos="-0.020673 0 0.007524"
+                  type="sphere" size="0.003" rgba="0 1 1 1" group="5"/>
+            <body name="ag95_right_finger_pad" pos="-0.021173 0.00875 0.022224">
+              <geom name="ag95_right_pad_visual" type="mesh" mesh="ag95_vendor_pad_visual"
+                    pos="-0.0705 0 -0.12056" rgba="0.90 0.91 0.94 1"
+                    contype="0" conaffinity="0" group="2"/>
+              <geom name="ag95_right_pad_collision" type="box" size="0.006 0.020 0.006"
+                    pos="-0.0012464 0 0.00743378" friction="0.001 0.001 0.001" priority="2"
+                    condim="4" solref="0.50 1" solimp="0.70 0.90 0.004"
+                    contype="2" conaffinity="1" group="3"/>
+              <site name="ag95_right_tip" pos="-0.0012464 0 0.00743378"
+                    type="sphere" size="0.004" rgba="1 0.8 0 1" group="5"/>
+            </body>
+          </body>
+        </body>
+
+        <body name="ag95_right_inner_knuckle" pos="0.0245 0.0397 0.09116"
+              euler="0 0.790790493 -3.141592654">
+          <joint name="ag95_right_inner_knuckle_joint" type="hinge" axis="0 -1 0"
+                 range="-0.01 0.94" damping="0.08"/>
+          <geom name="ag95_right_inner_visual" type="mesh" mesh="ag95_vendor_inner_visual"
+                pos="-0.016 0.0254 -0.10586" rgba="0.78 0.18 0.12 1"
+                contype="0" conaffinity="0" group="2"/>
+          <geom name="ag95_right_inner_collision" type="mesh" mesh="ag95_vendor_inner_collision"
+                pos="-0.016 0.0254 -0.10586" contype="2" conaffinity="1" group="3"/>
+          <site name="ag95_right_inner_pin" pos="0 0.01665 0.055"
+                type="sphere" size="0.003" rgba="1 0 0 1" group="5"/>
+        </body>
+      </body>
+
+      <!-- Compatibility sites are synchronised to the moving pad midpoint. -->
+      <site name="ag95_pinch" pos="0 0 0.16667" type="sphere" size="0.006"
+            rgba="1 0 1 1" group="5"/>
+      <site name="gripper_pinch" pos="0 0 0.16667" type="sphere" size="0.006"
+            rgba="1 0 1 1" group="5"/>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <general name="gripper_fingers" joint="ag95_left_outer_knuckle_joint"
+             ctrlrange="0 255" forcerange="-0.1 0.1"
+             gainprm="0.182352941176 0 0" biasprm="0 -50 -10"/>
+  </actuator>
+
+  <equality>
+    <!-- Restore the SDF-only inner_knuckle_to_finger_joint omitted by URDF.
+         Anchors are the verified q=0 world points of the two matching pins. -->
+    <connect name="ag95_left_inner_link_closure"
+             body1="ag95_left_inner_knuckle" body2="ag95_left_finger"
+             anchor="0.05510002 -0.00875 0.14454060" solref="0.003 1"/>
+    <connect name="ag95_right_inner_link_closure"
+             body1="ag95_right_inner_knuckle" body2="ag95_right_finger"
+             anchor="-0.05510002 0.00875 0.14454060" solref="0.003 1"/>
+    <!-- All five passive joints follow the driven outer knuckle.  The finger
+         axes are reversed, so equal coordinates keep both pads parallel. -->
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_right_outer_knuckle_joint"
+           polycoef="0 1 0 0 0" solref="0.003 1"/>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_left_finger_joint"
+           polycoef="0 1 0 0 0" solref="0.003 1"/>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_right_finger_joint"
+           polycoef="0 1 0 0 0" solref="0.003 1"/>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_left_inner_knuckle_joint"
+           polycoef="0 1 0 0 0" solref="0.003 1"/>
+    <joint joint1="ag95_left_outer_knuckle_joint" joint2="ag95_right_inner_knuckle_joint"
+           polycoef="0 1 0 0 0" solref="0.003 1"/>
+  </equality>
+</mujoco>

@@ -51,6 +51,9 @@ def test_cli_defaults_to_dry_run_and_disables_gripper(tmp_path):
     assert observed["models_dir"] == Path("models")
     assert observed["mode"] is RunMode.DRY_RUN
     assert observed["use_gripper"] is False
+    assert observed["fixed_diffusion_noise_seed"] == (
+        autonomy.DEFAULT_FIXED_DIFFUSION_NOISE_SEED
+    )
     assert observed["record_runtime_package"] is False
     assert observed["runtime_package_root"] == autonomy.DEFAULT_RUNTIME_PACKAGE_ROOT
     assert session.controller.ran is True
@@ -103,6 +106,20 @@ def test_cli_forwards_fixed_noise_and_servo_hold_without_enabling_gripper(tmp_pa
     assert observed["fixed_diffusion_noise_seed"] == 17
     assert observed["diagnostic_servo_hold"] is True
     assert observed["use_gripper"] is False
+
+
+def test_cli_can_restore_fresh_diffusion_noise_for_diagnosis(tmp_path):
+    observed, session = {}, FakeSession()
+    original = autonomy.build_controller
+    autonomy.build_controller = lambda **kwargs: (observed.update(kwargs) or session)
+    try:
+        assert autonomy.main([
+            "--models", "models", "--log-dir", str(tmp_path),
+            "--fresh-diffusion-noise",
+        ]) == 0
+    finally:
+        autonomy.build_controller = original
+    assert observed["fixed_diffusion_noise_seed"] is None
 
 
 def test_cli_forwards_runtime_package_options(tmp_path):
@@ -164,6 +181,7 @@ if __name__ == "__main__":
         test_execute_requires_fixed_task_confirmation()
         test_execute_enables_gripper_only_after_confirmation(path)
         test_cli_forwards_fixed_noise_and_servo_hold_without_enabling_gripper(path)
+        test_cli_can_restore_fresh_diffusion_noise_for_diagnosis(path)
         test_cli_forwards_runtime_package_options(path)
         test_runtime_package_root_failure_happens_before_worker_start(path)
     test_robot_state_reader_tracks_last_commanded_gripper()

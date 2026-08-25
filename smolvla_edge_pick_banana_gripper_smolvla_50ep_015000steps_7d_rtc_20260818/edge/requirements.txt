@@ -1,0 +1,15 @@
+# SmolVLA edge runtime — RTX 4060 laptop (Linux)
+#
+# Minimum (ONNX Runtime path):
+#   onnxruntime-gpu==1.20.*     # MATCH the version to your CUDA/cuDNN:
+#                              #  - CUDA 12.x -> onnxruntime-gpu 1.17-1.20
+#                              #  - CUDA 13  -> onnxruntime-gpu >=1.21
+#   numpy
+#
+# Optional (TensorRT engines, faster):
+#   tensorrt                     # version must match your installed TensorRT + CUDA
+#
+# Then run:
+#   python build_engines.py --models <onnx dir> --out engines          # fp32 (safe)
+#   python build_engines.py --models <onnx dir> --out engines --fp16   # faster
+#   python runtime.py --models <onnx dir> --provider trt --engines engines

@@ -48,6 +48,44 @@ python data_collection/convert_to_lerobot.py /media/kaly-guo/gello_data/pick_ban
 
 输出特征固定为 `observation.state`（实测 UR5e 6 轴 + 夹爪）、`action`（6 轴目标 + 夹爪命令）、`observation.images.wrist_rgb`、`observation.images.wrist_depth` 与 `observation.images.external_rgb`。深度以毫米 `uint16` 写入 LeRobot depth video。
 
+## MuJoCo + 双相机回放
+
+完整操作、相机/桌面坐标说明、AG95 模型含义与故障排查见
+[`docs/REPLAY.md`](../docs/REPLAY.md)。
+
+原始 session 可在**不连接任何真机接口**的前提下回放。播放器使用带桌面的
+`scene_desktop_replay.xml`，并使用每个
+`control_tick` 的时间戳和相机 frame id，同时显示两路录制 RGB，并用实测
+UR5e 关节角（缺失时回退到请求关节角）驱动 MuJoCo。外置相机读取已验收的
+`calibration/external_20260729/calibration_result.json`，腕部相机使用 session
+保存的 D435i 内参和已验证的 Park 安装外参：
+
+```bash
+python -m data_collection.replay_session \
+  /media/kaly-guo/gello_data/pick_banana/session_YYYYmmdd_HHMMSS
+```
+
+按 `Space` 暂停/继续，按 `Esc` 或 `q` 退出。默认 MuJoCo 视角是与真实视频
+对应的标定外置相机；在 MuJoCo 窗口按 `C` 循环切换，或按 `1` 外置、`2` 腕部、
+`3` 桌面总览、`4` 自由视角（鼠标旋转/平移，滚轮缩放）。也可用
+`--sim-camera wrist`、`--sim-camera overview` 或 `--sim-camera free` 直接启动，
+或用 `--state-source requested` 查看请求目标而非实测状态。
+回放不会复现未录制的物体位姿或接触动力学，且不会打开 RTDE、串口或相机设备。
+回放桌面场景刻意不含箱子、瓶子、杯子等物体；这些仅保留在用于规划抓取的
+`scene_desktop_pick_place.xml` 中。
+
+SmolVLA 执行时写出的 `run_*` 诊断包也可传给同一个命令。它使用
+`control.npz` 中的 `dispatch/measured_q` 驱动机器人，并按 `inference.npz` 的
+时间戳显示最近一次用于推理的 JPEG 双相机帧：
+
+```bash
+python -m data_collection.replay_session \
+  /media/kaly-guo/gello_data/smolvla_diagnostics/run_1786015155025505084
+```
+
+诊断包不保存 D435i 内参，因此腕部仿真相机保留场景默认 FOV；外置仿真相机仍使用
+已验收的 eye-to-hand 标定。两路 JPEG 本身会以录制时的原始画面显示。
+
 依赖清单见 `requirements-hardware.txt`。当前 `lerobot==0.6.0` 原生写出 v3.0 数据，正是本项目采用的版本。仍需安装 PyAV（`av`，提供视频编解码链路）和 `imageio-ffmpeg`；D435i 还需要 `pyrealsense2`。
 
 注意：LeRobot 会依赖无 GUI 的 `opencv-python-headless`，它适合训练服务器、但**不能打开预览或标定窗口**。在本机安装 LeRobot 后，务必执行下面这条命令，让带 Qt GUI 和 ArUco 模块的 OpenCV 最后覆盖 `cv2`：

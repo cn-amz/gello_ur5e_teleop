@@ -11,7 +11,9 @@
   <!-- ur5e.xml sets meshdir="assets" inside its include.  Reset it before
        AG95, whose mesh paths are relative to gello_teleop/models/. -->
   <compiler meshdir="../models"/>
-  <include file="../models/ag95.xml"/>
+  <!-- Fruit-scene AG95 variant with fingertip collision pads for planning
+       metrics.  The shared ag95.xml stays collision-free for FK/TCP scenes. -->
+  <include file="../models/ag95_vendor_closed_loop.xml"/>
   <!-- D435i OBJ files are supplied through this repository's assets symlink. -->
   <compiler meshdir="../assets"/>
   <include file="../models/realsense_d435i.xml"/>
@@ -77,18 +79,35 @@
       <inertial mass="0.12" pos="0 0 0.016" diaginertia="0.00013 0.00013 0.00002"/>
       <geom name="banana_left" type="capsule" size="0.017"
             fromto="-0.080 -0.006 0.022 -0.026 -0.002 0.008" material="fruit_banana"
-            friction="1.2 0.01 0.001"/>
+            contype="0" conaffinity="0"/>
       <geom name="banana_middle" type="capsule" size="0.017"
             fromto="-0.026 -0.002 0.008 0.030 -0.002 0.008" material="fruit_banana"
-            friction="1.2 0.01 0.001"/>
+            contype="0" conaffinity="0"/>
       <geom name="banana_right" type="capsule" size="0.017"
             fromto="0.030 -0.002 0.008 0.082 -0.006 0.022" material="fruit_banana"
+            contype="0" conaffinity="0"/>
+      <!-- The compliant pads grasp the banana's central section.  Restrict
+           the non-overlapping physical proxy to that 60 mm section so the
+           40 mm-wide pads contact its cylindrical flank, not the end-cap at
+           a pad corner.  The full curved banana remains visible above. -->
+      <geom name="banana_collision" type="capsule" size="0.017"
+            fromto="-0.030 -0.002 0.008 0.030 -0.002 0.008"
+            rgba="0 0 0 0" group="3"
             friction="1.2 0.01 0.001"/>
     </body>
 
   </worldbody>
 
   <contact>
+    <!-- Fruit contact is intentionally restricted to the two compliant pad
+         bodies.  Metal linkage collision remains active for the table/bin. -->
+    <exclude body1="banana" body2="ag95_left_outer_knuckle"/>
+    <exclude body1="banana" body2="ag95_left_finger"/>
+    <exclude body1="banana" body2="ag95_left_inner_knuckle"/>
+    <exclude body1="banana" body2="ag95_right_outer_knuckle"/>
+    <exclude body1="banana" body2="ag95_right_finger"/>
+    <exclude body1="banana" body2="ag95_right_inner_knuckle"/>
+    <exclude body1="banana" body2="ag95_body"/>
     <exclude body1="wrist_2_link" body2="d435i"/>
     <exclude body1="wrist_3_link" body2="d435i"/>
     <exclude body1="table" body2="table"/>

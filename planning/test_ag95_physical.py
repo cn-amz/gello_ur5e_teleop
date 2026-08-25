@@ -52,6 +52,56 @@ def test_vendor_rpy_is_fixed_axis_xyz_and_pad_tcp_tracks_motion() -> None:
     assert np.allclose(env.data.site("gripper_pinch").xpos, physical_midpoint, atol=1e-5)
 
 
+def test_inner_limiting_links_close_the_loop_and_pads_remain_parallel() -> None:
+    """Both missing inner links must stay pinned to their finger bodies."""
+    env = PickPlaceEnv(domain_randomization=False, control_mode="cartesian_delta")
+    try:
+        env.reset(seed=0)
+        for name in (
+            "ag95_left_inner_link_closure",
+            "ag95_right_inner_link_closure",
+        ):
+            assert env.model.equality(name).id >= 0
+
+        for ctrl in (0.0, 63.75, 127.5, 191.25, 255.0):
+            env.settle_ag95_gripper(ctrl)
+            for side in ("left", "right"):
+                inner_pin = env.data.site(f"ag95_{side}_inner_pin").xpos
+                finger_pin = env.data.site(f"ag95_{side}_finger_inner_pin").xpos
+                assert np.linalg.norm(inner_pin - finger_pin) < 1e-7
+
+            left_frame = env.data.body("ag95_left_finger_pad").xmat.reshape(3, 3)
+            right_frame = env.data.body("ag95_right_finger_pad").xmat.reshape(3, 3)
+            # The right branch is mirrored by 180 degrees about tool-forward:
+            # inward face normals are opposite; pad vertical axes are equal.
+            assert np.allclose(left_frame[:, 0], -right_frame[:, 0], atol=1e-7)
+            assert np.allclose(left_frame[:, 2], right_frame[:, 2], atol=1e-7)
+    finally:
+        env.close()
+
+
+def test_vendor_visual_meshes_are_visible() -> None:
+    """The viewer must render every AG95 link, not only collision pads."""
+    env = PickPlaceEnv(domain_randomization=False, control_mode="cartesian_delta")
+    try:
+        for name in (
+            "ag95_base_visual", "ag95_body_visual",
+            "ag95_left_outer_visual", "ag95_left_inner_visual",
+            "ag95_left_finger_visual", "ag95_left_pad_visual",
+            "ag95_right_outer_visual", "ag95_right_inner_visual",
+            "ag95_right_finger_visual", "ag95_right_pad_visual",
+        ):
+            geom_id = env.model.geom(name).id
+            assert env.model.geom_type[geom_id] == mujoco.mjtGeom.mjGEOM_MESH
+            assert env.model.geom_group[geom_id] == 2
+            assert env.model.geom_rgba[geom_id, 3] == 1.0
+            assert env.model.geom_dataid[geom_id] >= 0
+    finally:
+        env.close()
+
+
 if __name__ == "__main__":
     test_vendor_rpy_is_fixed_axis_xyz_and_pad_tcp_tracks_motion()
+    test_inner_limiting_links_close_the_loop_and_pads_remain_parallel()
+    test_vendor_visual_meshes_are_visible()
     print("Physical AG95 checks passed")

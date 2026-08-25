@@ -34,10 +34,27 @@ from planning.sim_graspnet_perception import (
 )
 OPEN_GRIPPER_ACTION = -1.0  # Cartesian-delta action convention: -1=open.
 CLOSED_GRIPPER_ACTION = 1.0
-# GraspNet columns are [approach, finger-opening, height].  The vendor AG95
-# base uses [jaw-closing, height, tool-forward], so this maps AG95 axes into
-# the GraspNet frame.  The pinch centre itself is obtained at runtime from the
-# two physical pad collision centres, not from a fixed XML offset.
+# Software-pipeline pinch-height feasibility band (fruit scene): the fingertip
+# pads must clear the table during the open descent (lower bound) while still
+# closing around the fruit body (upper bound).  The lower bound is keyed to the
+# settled banana centreline (~0.632 m with TABLE_Z = 0.615): a top-down grasp
+# pinches at the centreline, and the pads sit ~9-17 mm below the pinch site, so
+# 0.625 gives ~8 mm of descent clearance while keeping the best candidate.
+# These are planning-metric heuristics keyed to the current scene, not
+# sim-to-real claims.
+PINCH_Z_MIN_M = 0.625  # banana centreline, pads clear table during descent
+PINCH_Z_MAX_M = 0.655  # TABLE_Z + 0.040
+# GraspNet columns are [approach, finger-opening, height].  The MuJoCo AG95
+# base frame is [x=jaw-closing, y=tool-forward, z=pointing]: the crank/pad
+# bodies sit at +/-x and the gripper_pinch site at +z.  Columns of this matrix
+# map AG95 axes into the GraspNet frame, so that R @ GRASPNET_R_AG95 places the
+# AG95 jaws along the GraspNet finger-opening (R[:,1], the direction that
+# straddles the fruit) and the pointing axis along the approach (R[:,0]):
+#   col0 jaw-closing  -> (0,1,0) = finger-opening
+#   col1 tool-forward -> (0,0,1) = height
+#   col2 pointing     -> (1,0,0) = approach
+# The pinch centre itself is obtained at runtime from the two physical pad
+# collision centres, not from a fixed XML offset.
 GRASPNET_R_AG95 = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 DEFAULT_VIEWER_CANDIDATE_PATH = Path("/tmp/gello_graspnet_sim/pregrasp_candidates_world.npy")
 
@@ -93,6 +110,42 @@ def pace_viewer(env: PickPlaceEnv, viewer, *, playback_rate: float, simulated_se
         time.sleep(simulated_seconds / playback_rate)
 
 
+def candidate_pinch_target(candidate_world: np.ndarray) -> np.ndarray:
+    """Return the AG95 pinch position for a world-frame GraspNet candidate.
+
+    GraspNet stores the grasp-frame origin at the object's contact point; the
+    fingertips/pinch plane sit ``depth`` (column 3) further along the approach
+    axis (rotation column 0).  Positioning the pinch at ``translation`` would
+    leave the gripper ``depth`` short of the object on every grasp.
+    """
+    candidate = np.asarray(candidate_world, dtype=np.float32)
+    if candidate.shape != (17,):
+        raise ValueError("candidate_world must have shape (17,)")
+    approach = candidate[4:13].reshape(3, 3)[:, 0]
+    depth = float(candidate[3])
+    if depth < 0.0:
+        raise ValueError("candidate depth must be non-negative")
+    return candidate[13:16] + approach * depth
+
+
+def filter_candidates_by_pinch_height(candidates_world: np.ndarray) -> np.ndarray:
+    """Keep candidates whose AG95 pinch can reach the fruit without hitting the table.
+
+    The pinch (fingertip closure plane) must sit high enough that the fingertip
+    pads clear the table during the open descent, and low enough that the pads
+    still close around the fruit body instead of above it.
+    """
+    candidates = np.asarray(candidates_world, dtype=np.float32)
+    if candidates.ndim != 2 or candidates.shape[1] != 17:
+        raise ValueError("candidates_world must have shape (N, 17)")
+    if len(candidates) == 0:
+        return candidates
+    pinch_z = np.array(
+        [candidate_pinch_target(candidate)[2] for candidate in candidates], dtype=np.float32
+    )
+    return candidates[(pinch_z >= PINCH_Z_MIN_M) & (pinch_z <= PINCH_Z_MAX_M)]
+
+
 def candidate_pregrasp_target(candidate_world: np.ndarray, approach_height_m: float) -> np.ndarray:
     """Return a vertical, open-gripper pregrasp target from one world candidate."""
     candidate = np.asarray(candidate_world, dtype=np.float32)
@@ -100,7 +153,7 @@ def candidate_pregrasp_target(candidate_world: np.ndarray, approach_height_m: fl
         raise ValueError("candidate_world must have shape (17,)")
     if approach_height_m <= 0.0:
         raise ValueError("approach_height_m must be positive")
-    target = candidate[13:16].copy()
+    target = candidate_pinch_target(candidate)
     target[2] += approach_height_m
     return target
 
@@ -124,7 +177,7 @@ def candidate_oriented_pregrasp_target(candidate_world: np.ndarray, approach_dis
     if approach_distance_m <= 0.0:
         raise ValueError("approach_distance_m must be positive")
     approach_axis = candidate[4:13].reshape(3, 3)[:, 0]
-    return candidate[13:16] - approach_axis * approach_distance_m
+    return candidate_pinch_target(candidate) - approach_axis * approach_distance_m
 
 
 def _rotation_vector_from_matrix(rotation: np.ndarray) -> np.ndarray:
@@ -235,19 +288,25 @@ def wrist_candidates_in_world(env: PickPlaceEnv, args: argparse.Namespace) -> tu
         collision_threshold=args.graspnet_collision_threshold,
     )
     collision_free = banana_near[collision_free_mask]
-    print(
-        f"wrist banana_pixels={int(mask.sum())}; candidate_counts: "
-        f"raw={len(raw)}, nms={len(nms)}, banana_near={len(banana_near)}, "
-        f"graspnet_collision_free={len(collision_free)}"
-    )
-    if len(collision_free) == 0:
-        raise RuntimeError("no collision-free banana GraspNet candidates; no motion will be attempted")
     world_candidates = transform_grasp_candidates(
         collision_free, world_T_opencv_camera(env, "wrist")
     )
+    # The pinch-height check must run in world axes (the table plane), not in
+    # the wrist-camera depth frame, so it happens after the world transform.
+    feasible = filter_candidates_by_pinch_height(world_candidates)
+    print(
+        f"wrist banana_pixels={int(mask.sum())}; candidate_counts: "
+        f"raw={len(raw)}, nms={len(nms)}, banana_near={len(banana_near)}, "
+        f"graspnet_collision_free={len(collision_free)}, reachable_pinch={len(feasible)}"
+    )
+    if len(feasible) == 0:
+        raise RuntimeError(
+            "no reachable-pinch-height banana GraspNet candidates; "
+            "lower PINCH_Z bounds or widen the feasibility band before attempting motion"
+        )
     ranked_candidates, ranking_metrics = rank_candidates_by_quality_and_motion(
         env,
-        world_candidates,
+        feasible,
         approach_distance_m=args.approach_height,
         quality_weight=args.quality_weight,
         translation_weight=args.translation_weight,
@@ -412,6 +471,9 @@ def _move_gripper_to_pinch_target(
                     )
                     env.data.qvel[qpos_address:qpos_address + 6] = 0.0
                 mujoco.mj_step(env.model, env.data)
+                stabilizer = getattr(env, "stabilize_ag95_after_step", None)
+                if stabilizer is not None:
+                    stabilizer()
                 env.sync_ag95_reference_sites()
             env.steps += 1
             applied_ctrl = env.data.ctrl[env.gripper_actuator_id]
@@ -471,8 +533,10 @@ def close_gripper_and_hold(
     if hold_steps <= 0:
         raise ValueError("hold_steps must be positive")
     for _ in range(hold_steps):
+        centering = getattr(env, "ag95_contact_centering_delta", None)
+        delta = centering() if centering is not None else np.zeros(3)
         _, _, _, _, info = env.step(
-            np.array([0.0, 0.0, 0.0, CLOSED_GRIPPER_ACTION], dtype=np.float32)
+            np.array([*delta, CLOSED_GRIPPER_ACTION], dtype=np.float32)
         )
         if not np.isclose(info["gripper_cmd"], 255.0):
             raise RuntimeError("close-and-lift invariant failed: AG95 command mismatch")
@@ -486,9 +550,11 @@ def close_gripper_and_hold(
             playback_rate=playback_rate,
             simulated_seconds=env.steps_per_policy * env.model.opt.timestep,
         )
-    # The input command is position-like, but a four-bar linkage needs a
-    # bounded settling interval before a contact/lift result is meaningful.
-    env.settle_ag95_gripper(255.0, steps=150)
+    # The input command is position-like, but the compliant pads must first
+    # settle at low friction before preload and transport friction are enabled.
+    engage = getattr(env, "engage_ag95_grasp", None)
+    if engage is not None and not engage():
+        raise TrajectoryCollisionError("AG95 did not establish bilateral pad contact")
     if collision_guard is not None:
         collision = collision_guard(env)
         if collision is not None:
@@ -624,10 +690,10 @@ def run(args: argparse.Namespace) -> None:
         if not reached:
             raise RuntimeError("pregrasp target was not reached; do not proceed to descent or closure")
         if args.descend:
-            print("starting vertical descent to the candidate centre; gripper remains locked OPEN")
+            print("starting vertical descent to the candidate pinch; gripper remains locked OPEN")
             descended, descent_error = move_open_gripper_to_pregrasp(
                 env,
-                candidate[13:16],
+                candidate_pinch_target(candidate),
                 max_steps=args.max_move_steps,
                 tolerance_m=args.position_tolerance,
                 target_attachment_rotation=target_rotation,
@@ -657,7 +723,7 @@ def run(args: argparse.Namespace) -> None:
                 viewer=viewer,
                 playback_rate=args.playback_rate,
             )
-            lift_target = candidate[13:16].copy()
+            lift_target = candidate_pinch_target(candidate)
             lift_target[2] += args.lift_height
             lifted, lift_error = move_closed_gripper_to_lift(
                 env,

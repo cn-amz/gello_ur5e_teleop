@@ -1,0 +1,59 @@
+{
+ "ckpt": "/home/public_wx/ghl/smolvla/train/run_gripper/checkpoints/015000/pretrained_model",
+ "task": "pick the banana and place it on the white paper",
+ "image_hw": [
+  480,
+  640
+ ],
+ "chunk_size": 50,
+ "max_action_dim": 32,
+ "action_dim": 7,
+ "num_steps": 10,
+ "n_layers": 16,
+ "kv_shape": [
+  1,
+  241,
+  5,
+  64
+ ],
+ "prefix_len": 241,
+ "fps": 50,
+ "opset": 18,
+ "eps": 1e-08,
+ "dataset": "pick_banana_gripper@50ep/59980frames",
+ "sha256": {
+  "g1_prefix.onnx": "1132730bbee9347d570793647a958d4969ebcb866e138e8208a3a38d423505a7",
+  "g2_denoise.onnx": "b67ce0a21d53bfdacddb7df42d90d93ecfd5d260dff282594c73076c4454643f",
+  "norm.npz": "048aa78a3de1286daac17453e4c8b54c9e5a2a5d1d3b6b5336ab0c8f69e88b2b"
+ },
+ "rtc": {
+  "enabled": true,
+  "execution_horizon": 10,
+  "max_guidance_weight": 10,
+  "prefix_attention_schedule": "linear",
+  "guidance_impl": "identity_correction",
+  "g2_extra_inputs": {
+   "prev_chunk_left_over": {
+    "shape": [
+     1,
+     50,
+     32
+    ],
+    "dtype": "float32",
+    "space": "normalized",
+    "required": true
+   },
+   "prev_chunk_mask": {
+    "shape": [
+     1,
+     50
+    ],
+    "dtype": "float32",
+    "space": "prefix_weights",
+    "required": true,
+    "semantics": "lerobot get_prefix_weights: ones(delay) ++ linspace(1,0,horizon-delay+2)[1:-1] ++ zeros(50-horizon); all-zeros = guidance off (no prev)"
+   }
+  },
+  "optional_inputs": {}
+ }
+}

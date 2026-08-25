@@ -1,0 +1,78 @@
+<mujoco model="ur5e_desktop_replay">
+  <compiler angle="radian" autolimits="true"
+            meshdir="../assets;../../code/mujoco_menagerie/robotiq_2f85/assets"/>
+
+  <!-- The replay scene deliberately keeps the robot/table context only.
+       Pick-and-place objects live in scene_desktop_pick_place.xml instead. -->
+  <include file="../../code/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"/>
+  <include file="../models/ag95.xml"/>
+  <include file="../models/realsense_d435i.xml"/>
+
+  <asset>
+    <material name="table_brown" rgba="0.45 0.30 0.18 1"/>
+    <texture type="skybox" builtin="gradient" rgb1="0.4 0.55 0.7" rgb2="0.1 0.15 0.2"
+             width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge"
+             rgb1="0.25 0.30 0.35" rgb2="0.18 0.22 0.28" markrgb="0.5 0.5 0.5"
+             width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true"
+              texrepeat="5 5" reflectance="0.15"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.2 0 1.8" dir="0 0 -1" directional="true" diffuse="0.8 0.8 0.8"/>
+    <light pos="-0.5 0.5 1.0" directional="false" diffuse="0.15 0.15 0.15"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
+
+    <!-- Optional broad context view.  The replay default is the calibrated
+         external_rgb_camera, not this synthetic overview. -->
+    <camera name="scene_overview"
+            pos="0 -2.0 1.8"
+            quat="0.898 0.441 0 0"
+            mode="fixed"
+            fovy="60"
+            resolution="1280 720"/>
+
+    <!-- Replaced at replay startup from the real eye-to-hand calibration. -->
+    <camera name="external_rgb_camera"
+            pos="0 0 1"
+            quat="1 0 0 0"
+            mode="fixed"
+            fovy="45"
+            resolution="640 480"/>
+
+    <!-- Table top is at z=0.615 (centre 0.60 plus 15 mm half-thickness).
+         The UR5e base is moved to this mounting height by the
+         replay tool before base-relative camera calibration is applied. -->
+    <body name="table" pos="0 0 0">
+      <geom name="table_top" type="box" size="0.6375 0.45 0.015"
+            pos="0.0 -0.45 0.60" material="table_brown"
+            friction="0.6 0.3 0.1"/>
+      <geom name="leg_fl" type="cylinder" size="0.018"
+            fromto="-0.61 -0.87 0.0  -0.61 -0.87 0.585" material="table_brown"/>
+      <geom name="leg_fr" type="cylinder" size="0.018"
+            fromto="-0.61 -0.03 0.0  -0.61 -0.03 0.585" material="table_brown"/>
+      <geom name="leg_bl" type="cylinder" size="0.018"
+            fromto=" 0.61 -0.87 0.0   0.61 -0.87 0.585" material="table_brown"/>
+      <geom name="leg_br" type="cylinder" size="0.018"
+            fromto=" 0.61 -0.03 0.0   0.61 -0.03 0.585" material="table_brown"/>
+    </body>
+  </worldbody>
+
+  <contact>
+    <exclude body1="wrist_2_link" body2="d435i"/>
+    <exclude body1="wrist_3_link" body2="d435i"/>
+    <exclude body1="table" body2="table"/>
+    <exclude body1="forearm_link" body2="table"/>
+    <exclude body1="wrist_1_link" body2="table"/>
+    <exclude body1="wrist_2_link" body2="table"/>
+    <exclude body1="wrist_3_link" body2="table"/>
+  </contact>
+
+  <statistic center="0.0 -0.45 0.60" extent="1.8"/>
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.1 0.1 0.1" specular="0 0 0"/>
+    <rgba haze="0.1 0.15 0.2 1"/>
+    <global azimuth="160" elevation="-25"/>
+  </visual>
+</mujoco>

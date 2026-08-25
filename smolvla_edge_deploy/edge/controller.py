@@ -26,6 +26,14 @@ class StopRun(RuntimeError):
     """Intentional fail-closed terminal condition."""
 
 
+# The two ONNX graphs are ~1.6 GB combined.  On a cold CUDA context, loading
+# both graphs and running the reference warmup can exceed ten seconds even
+# though the provider is healthy.  This gate still prevents RTDE connection
+# before the worker is ready, but avoids treating slow model initialization as
+# a CUDA failure.
+DEFAULT_WORKER_STARTUP_TIMEOUT_NS = 60_000_000_000
+
+
 class AutonomyController:
     """Own RTDE lifecycle while inference remains in an isolated child."""
 
@@ -44,11 +52,12 @@ class AutonomyController:
         max_sensor_to_result_ns=300_000_000,
         max_runtime_ns=60_000_000_000,
         startup_sensor_timeout_ns=2_000_000_000,
-        worker_startup_timeout_ns=10_000_000_000,
+        worker_startup_timeout_ns=DEFAULT_WORKER_STARTUP_TIMEOUT_NS,
         worker_startup_poll_ns=50_000_000,
         stop_requested=lambda: False,
         diagnostic_servo_hold=False,
         runtime_package=None,
+        inference_period_points=1,
     ):
         self.backend = backend
         self.frames = frames
@@ -67,6 +76,7 @@ class AutonomyController:
         self.stop_requested = stop_requested
         self.diagnostic_servo_hold = bool(diagnostic_servo_hold)
         self.runtime_package = runtime_package
+        self.inference_period_points = max(1, int(inference_period_points))
         self.runtime_package_shutdown_status = None
         self._servo_hold_target = None
         self._next_request_id = 1
@@ -83,6 +93,7 @@ class AutonomyController:
         pending_since_ns = None
         startup_sensor_wait_started_ns = None
         tick = 0
+        last_inference_submit_tick = None
         next_deadline_ns = None
         has_selectable_action = False
         try:
@@ -105,6 +116,11 @@ class AutonomyController:
                         remaining_ns / 1_000_000_000,
                     )
                 ):
+                    rtc_support = getattr(self.worker, "rtc_support", {})
+                    print(
+                        "[Autonomy] model_mode="
+                        + ("rtc" if rtc_support.get("model_rtc") else "legacy")
+                    )
                     break
             if self.stop_requested():
                 raise StopRun("operator_stop")
@@ -161,9 +177,15 @@ class AutonomyController:
                     requested_ns=now_ns,
                     request_id=request_id,
                 )
-                self.worker.submit(request)
-                if pending_since_ns is None:
-                    pending_since_ns = now_ns
+                inference_due = (
+                    last_inference_submit_tick is None
+                    or tick - last_inference_submit_tick >= self.inference_period_points
+                )
+                if inference_due:
+                    self.worker.submit(request)
+                    last_inference_submit_tick = tick
+                    if pending_since_ns is None:
+                        pending_since_ns = now_ns
                 result = self.worker.take_result()
                 # Work submitted above can stall (or simply be descheduled)
                 # after the tick began.  Safety and action timing must use
@@ -495,6 +517,10 @@ class AutonomyController:
                 "fresh_per_inference"
                 if getattr(result, "fixed_diffusion_noise_seed", None) is None
                 else "fixed_per_worker"
+            ),
+            "rtc_used": bool(getattr(result, "rtc_used", False)),
+            "inference_delay_steps": int(
+                getattr(result, "inference_delay_steps", 0)
             ),
             "cam1_age_ns": (
                 dispatch_ns - cam1_captured_ns

@@ -1,0 +1,4 @@
+interface:
+  display_name: "SmolVLA RTC Deploy"
+  short_description: "Validate and run legacy or RTC SmolVLA edge models"
+  default_prompt: "Validate the selected SmolVLA model package, build target TensorRT engines, and run the safe RTC/legacy deployment workflow."

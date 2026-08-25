@@ -8,3 +8,14 @@ __pycache__/
 .worktrees/
 smolvla_edge_deploy/onnx/
 autonomy_runs/
+
+# Generated model artifacts
+*.onnx
+*.npz
+*.engine
+*.pt
+*.pth
+*.ckpt
+
+# Generated code-graph artifacts
+graphify-out/

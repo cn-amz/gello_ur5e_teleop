@@ -20,6 +20,7 @@ Self-test replays the exact inputs/weights validated on the training server
 ONNX/TRT runtime is faithful before first real use.
 """
 import json
+import os
 import time
 from pathlib import Path
 
@@ -58,6 +59,7 @@ class SmolVLARuntime:
             self._load_trt(engines_dir)
         else:
             self._load_ort(provider)
+        self._rtc = self.rtc_support()
         if verbose:
             self._info()
 
@@ -86,6 +88,16 @@ class SmolVLARuntime:
                     f"{graph_name}; got {actual}"
                 )
 
+    def g1_input_names(self):
+        return [item.name for item in self.sess_g1.get_inputs()]
+
+    def g2_input_names(self):
+        return [item.name for item in self.sess_g2.get_inputs()]
+
+    def rtc_support(self):
+        from .rtc_compat import detect_rtc_support
+        return detect_rtc_support(self.g2_input_names(), self.g1_input_names())
+
     def _load_trt(self, engines_dir):
         import tensorrt as trt
         import ctypes
@@ -110,12 +122,18 @@ class SmolVLARuntime:
         Returns flat list of 33 arrays: kv_key_0..15, kv_val_0..15, prefix_pad_masks."""
         return self.sess_g1.run(None, {"img_cam1": img_cam1, "img_cam2": img_cam2, "state": state})
 
-    def denoise_step(self, x_t, t, kv):
+    def denoise_step(self, x_t, t, kv, rtc_feed=None):
         """x_t [1,50,32], t scalar, kv flat (32 arrays) -> v_t [1,50,32]."""
         feed = {"x_t": x_t, "timestep": np.array([t], dtype=np.float32)}
         for l in range(self.N_LAYERS):
             feed[f"kv_key_{l}"] = kv[l]
             feed[f"kv_val_{l}"] = kv[self.N_LAYERS + l]
+        if rtc_feed:
+            feed.update(rtc_feed)
+        elif self._rtc.get("model_rtc"):
+            feed["prev_chunk_left_over"] = np.zeros(
+                (1, self.CHUNK, self.MAX_ACTION_DIM), dtype=np.float32)
+            feed["prev_chunk_mask"] = np.zeros((1, self.CHUNK), dtype=np.float32)
         return self.sess_g2.run(["v_t"], feed)[0]
 
     def compute_action_chunk(self, img_cam1, img_cam2, state, noise=None):
@@ -132,6 +150,54 @@ class SmolVLARuntime:
             v_t = self.denoise_step(x_t, 1.0 + i * self.DT, kv)
             x_t = x_t + self.DT * v_t
         return x_t[0, :, : self.ACTION_DIM] * self.action_std + self.action_mean
+
+    def compute_action_chunk_full(
+        self, img_cam1, img_cam2, state, noise=None, *,
+        prev_chunk_left_over=None, inference_delay=0,
+        guidance_weight=None, execution_horizon=10,
+    ):
+        """Return normalized [50,32] and raw [50,7] actions.
+
+        RTC inputs are supplied only when the loaded ONNX graph advertises the
+        required pair.  Legacy models therefore keep their original behavior.
+        """
+        img1 = self._frame(img_cam1)
+        img2 = self._frame(img_cam2)
+        state = np.asarray(state, dtype=np.float32).reshape(1, -1)[:, : self.ACTION_DIM]
+        kv = self.encode_prefix(img1, img2, state)
+        if noise is None:
+            noise = np.random.randn(1, self.CHUNK, self.MAX_ACTION_DIM).astype(np.float32)
+        x_t = np.asarray(noise, dtype=np.float32)
+        rtc_feed = {}
+        if self._rtc.get("model_rtc"):
+            prefix = None if prev_chunk_left_over is None else np.asarray(
+                prev_chunk_left_over, dtype=np.float32)
+            padded = np.zeros((1, self.CHUNK, self.MAX_ACTION_DIM), dtype=np.float32)
+            prefix_len = 0 if prefix is None else min(len(prefix), self.CHUNK)
+            if prefix_len:
+                padded[0, :prefix_len, :min(prefix.shape[1], self.MAX_ACTION_DIM)] = \
+                    prefix[:prefix_len, :self.MAX_ACTION_DIM]
+            from .rtc_compat import build_prefix_mask
+            rtc_feed["prev_chunk_left_over"] = padded
+            rtc_feed["prev_chunk_mask"] = build_prefix_mask(
+                prefix_len, inference_delay, execution_horizon, self.CHUNK
+            )[None]
+            if self._rtc.get("inference_delay"):
+                rtc_feed["inference_delay"] = np.array([inference_delay], dtype=np.int64)
+            if self._rtc.get("guidance_weight"):
+                rtc_feed["guidance_weight"] = np.array(
+                    [10.0 if guidance_weight is None else guidance_weight], dtype=np.float32
+                )
+            if self._rtc.get("execution_horizon"):
+                rtc_feed["execution_horizon"] = np.array(
+                    [execution_horizon], dtype=np.int64
+                )
+        for i in range(self.NUM_STEPS):
+            v_t = self.denoise_step(x_t, 1.0 + i * self.DT, kv, rtc_feed)
+            x_t = x_t + self.DT * v_t
+        normalized = x_t[0].copy()
+        raw = normalized[:, :self.ACTION_DIM] * self.action_std + self.action_mean
+        return normalized, raw
 
     def _frame(self, img):
         """Raw camera frame -> [1,3,480,640] float32 [0,1].
@@ -189,22 +255,44 @@ class SmolVLARuntime:
         provs = getattr(self.sess_g1, "get_providers", lambda: [])()
         print(f"[runtime] G1 providers: {provs}")
         print(f"[runtime] task: {self.cfg.get('task')} | chunk={self.CHUNK} "
-              f"steps={self.NUM_STEPS} action_dim={self.ACTION_DIM}")
+              f"steps={self.NUM_STEPS} action_dim={self.ACTION_DIM} "
+              f"model_mode={'rtc' if self._rtc.get('model_rtc') else 'legacy'}")
 
 
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser()
     _HERE = Path(__file__).resolve().parent.parent  # package root (edge/..)
-    ap.add_argument("--models", default=str(_HERE / "onnx"))
+    ap.add_argument("--models", default=None)
+    ap.add_argument("--config", default=None,
+                    help="YAML containing models: <onnx directory>")
     ap.add_argument("--provider", default="cuda", choices=["cuda", "tensorrt", "trt", "cpu"])
     ap.add_argument("--engines", default=None)
     ap.add_argument("--run", action="store_true", help="print one action chunk")
     args = ap.parse_args(argv)
-    rt = SmolVLARuntime(args.models, provider=args.provider, engines_dir=args.engines)
-    if args.provider == "cuda":
-        rt.require_provider("CUDAExecutionProvider")
-    ok = rt.self_test()
+    models = args.models
+    config = {}
+    if args.config is not None:
+        import yaml
+        config_path = Path(args.config).resolve()
+        config = yaml.safe_load(config_path.read_text()) or {}
+        if models is None:
+            models = config.get("models")
+            if models and not Path(models).is_absolute():
+                models = str((config_path.parent / models).resolve())
+    if models is None:
+        models = str(_HERE / "onnx")
+    env = {}
+    if args.config is not None:
+        env = config.get("environment", {})
+    from .environment import cuda_child_environment, temporary_environment
+    child_base = dict(os.environ)
+    child_base.update({str(k): os.path.expandvars(str(v)) for k, v in env.items()})
+    with temporary_environment(cuda_child_environment(child_base)):
+        rt = SmolVLARuntime(models, provider=args.provider, engines_dir=args.engines)
+        if args.provider == "cuda":
+            rt.require_provider("CUDAExecutionProvider")
+        ok = rt.self_test()
     if args.run and ok:
         img = np.random.rand(1, 3, 480, 640).astype(np.float32)
         st = np.random.rand(1, 7).astype(np.float32)

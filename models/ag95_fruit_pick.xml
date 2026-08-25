@@ -1,0 +1,154 @@
+<mujoco model="dh_robotics_ag95_fruit_pick">
+  <!-- Fruit-scene variant of ag95.xml: identical visual four-bar geometry plus
+       two fingertip collision pads (ag95_*_pad_collision).  This is a
+       software-pipeline stand-in so planning metrics can exercise MuJoCo
+       contact; it is NOT a validated vendor AG95 contact model.  Keep the
+       shared ag95.xml collision-free for the FK/TCP and teleop scenes. -->
+  <asset>
+    <material name="ag95_dark" rgba="0.19 0.21 0.24 1"/>
+    <material name="ag95_metal" rgba="0.58 0.61 0.64 1"/>
+    <mesh name="ag95_base" file="../models/ag95_assets/base_link.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_crank" file="../models/ag95_assets/crank_Link.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_rod" file="../models/ag95_assets/rod_Link.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_proximal" file="../models/ag95_assets/proximal_phalanx_Link.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ag95_distal" file="../models/ag95_assets/distal_phalanx_Link.STL" scale="0.001 0.001 0.001"/>
+  </asset>
+
+  <worldbody>
+    <!-- Runtime code parents this body to wrist_3_link at the identity pose.
+         The two chains are the zero-angle (open) pose from the AG95 URDF. -->
+    <body name="ag95_base_link">
+      <geom type="mesh" mesh="ag95_base" material="ag95_dark" contype="0" conaffinity="0" group="2"/>
+
+      <!--
+        The two branches below form one four-bar mechanism per finger:
+
+          base -- crank -- rod
+            |              |
+         proximal -- distal
+
+        ``ag95_*_rod`` is the outer (most visible) connecting member.  Its
+        moving root is the crank pin; the other end is constrained to the
+        finger pin on ``ag95_*_distal`` in the equality section.  Keeping the
+        branches separate is necessary in MuJoCo because a body cannot have
+        two parents; the ``connect`` constraints below close the loops.
+      -->
+
+      <!-- finger 2, AG95 URDF's +X side -->
+      <body name="ag95_right_crank" pos="0.016 0 0.10586">
+        <joint name="ag95_right_knuckle" type="hinge" axis="0 -1 0"
+               range="0 0.6524" limited="true" damping="0.08"/>
+        <geom type="mesh" mesh="ag95_crank" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        <body name="ag95_right_rod" pos="0.0292080077784 0 -0.0227132622407">
+          <geom type="mesh" mesh="ag95_rod" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+          <!-- Origin is the rod's crank-side pivot. -->
+          <site name="ag95_right_rod_pin" pos="0 0 0"
+                type="sphere" size="0.0025" rgba="0 1 1 1" group="5"/>
+        </body>
+      </body>
+      <body name="ag95_right_proximal" pos="0.016 0 0.10586">
+        <!-- The main finger was previously fixed to the base while only the
+             lower crank moved.  Couple it to the same opening angle so the
+             visual four-bar assembly closes as one mechanism. -->
+        <joint name="ag95_right_proximal_joint" type="hinge" axis="0 -1 0"
+               range="0 0.6524" limited="true" damping="0.08"/>
+        <geom type="mesh" mesh="ag95_proximal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        <body name="ag95_right_distal" pos="0.0394969463769 0 0.0382752038125">
+          <geom type="mesh" mesh="ag95_distal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+          <!-- This is exactly the rod-side pivot in distal-link coordinates.
+               At the open pose it equals the rod origin above; it must keep
+               doing so while the four-bar closes. -->
+          <site name="ag95_right_finger_pin" pos="-0.0102889385985 0 -0.0609884660532"
+                type="sphere" size="0.0025" rgba="0 1 1 1" group="5"/>
+          <!-- Software-pipeline stand-in collision pad (fruit scene only).
+               The vendor chain is not yet accepted, so this pad makes the
+               current visual mechanism physically pinch for planning metrics
+               only; it is NOT a certified AG95 contact model.  A flat box
+               plate (face perpendicular to the jaw-closing X axis) stands in
+               for the real AG95 fingertip so that a round fruit is squeezed
+               on a flat face; the earlier round capsule let the banana roll
+               out of the grip during the lift.  The plate spans the fruit
+               cross-section at the pinch height and stays above the table. -->
+          <!-- Rigid collision pad.  The four-bar tilts each distal body down
+               38 deg at full close; the baked quat (rot_y ~37.4 deg) is the
+               exact counter-tilt so the collision FACE is vertical at full
+               close.  A free tilt hinge was tried first but any banana contact
+               launched the mechanism upward through the constraint solver, so
+               the pads must be rigid.  During approach the face tilts UP ~38
+               deg (harmless: the pads sit horizontally clear of the banana). -->
+          <geom name="ag95_right_pad_collision" type="box" size="0.006 0.02 0.012"
+                pos="0.010 0 0.0163" quat="0.9472 0 0.3206 0"
+                material="ag95_metal" group="3"
+                condim="3" solref="0.05 1" solimp="0.95 0.99 0.001" friction="1.2"/>
+        </body>
+      </body>
+
+      <!-- finger 1, AG95 URDF's -X side (rpy Z=3.14) -->
+      <body name="ag95_left_crank" pos="-0.016 0 0.10586" quat="0 0 0 1">
+        <joint name="ag95_left_knuckle" type="hinge" axis="0 -1 0"
+               range="0 0.6524" limited="true" damping="0.08"/>
+        <geom type="mesh" mesh="ag95_crank" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        <body name="ag95_left_rod" pos="0.0292080077784 0 -0.0227132622407">
+          <geom type="mesh" mesh="ag95_rod" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+          <site name="ag95_left_rod_pin" pos="0 0 0"
+                type="sphere" size="0.0025" rgba="0 1 1 1" group="5"/>
+        </body>
+      </body>
+      <body name="ag95_left_proximal" pos="-0.016 0 0.10586" quat="0 0 0 1">
+        <joint name="ag95_left_proximal_joint" type="hinge" axis="0 -1 0"
+               range="0 0.6524" limited="true" damping="0.08"/>
+        <geom type="mesh" mesh="ag95_proximal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+        <body name="ag95_left_distal" pos="0.0394969463769 0 0.0382752038125">
+          <geom type="mesh" mesh="ag95_distal" material="ag95_metal" contype="0" conaffinity="0" group="2"/>
+          <site name="ag95_left_finger_pin" pos="-0.0102889385985 0 -0.0609884660532"
+                type="sphere" size="0.0025" rgba="0 1 1 1" group="5"/>
+          <geom name="ag95_left_pad_collision" type="box" size="0.006 0.02 0.012"
+                pos="0.010 0 0.0163" quat="0.9472 0 0.3206 0"
+                material="ag95_metal" group="3"
+                condim="3" solref="0.05 1" solimp="0.95 0.99 0.001" friction="1.2"/>
+        </body>
+      </body>
+
+      <!-- Distal mesh +Z extremum is 40 mm in the source STL.  These are
+           visual tip reference points, and ag95_pinch is their geometric midpoint. -->
+      <site name="ag95_right_tip" pos="0.0554969463769 0 0.1841352038125"
+            type="sphere" size="0.005" rgba="1 0.8 0 1" group="5"/>
+      <site name="ag95_left_tip" pos="-0.0554969463769 0 0.1841352038125"
+            type="sphere" size="0.005" rgba="1 0.8 0 1" group="5"/>
+      <site name="ag95_pinch" pos="0 0 0.1841352038125"
+            type="sphere" size="0.007" rgba="1 0 1 1" group="5"/>
+      <!-- Compatibility name consumed by existing teleop, IK and recorder code. -->
+      <site name="gripper_pinch" pos="0 0 0.1841352038125"
+            type="sphere" size="0.007" rgba="1 0 1 1" group="5"/>
+    </body>
+  </worldbody>
+
+  <equality>
+    <!-- The outer linkage is not decorative: these two constraints are the
+         missing second attachment of each rod and turn the two open chains
+         into physical four-bar loops.  ``anchor`` is the verified open-pose
+         world point; MuJoCo stores the corresponding local point on both
+         bodies and enforces coincidence as they move. -->
+    <connect name="ag95_right_outer_link_closure"
+             body1="ag95_right_rod" body2="ag95_right_distal"
+             anchor="0.0452080077784 0 0.0831467377593"
+             solref="0.003 1"/>
+    <connect name="ag95_left_outer_link_closure"
+             body1="ag95_left_rod" body2="ag95_left_distal"
+             anchor="-0.0452080077784 0 0.0831467377593"
+             solref="0.003 1"/>
+    <joint joint1="ag95_right_knuckle" joint2="ag95_left_knuckle"
+           polycoef="0 1 0 0 0"/>
+    <joint joint1="ag95_right_knuckle" joint2="ag95_right_proximal_joint"
+           polycoef="0 1 0 0 0"/>
+    <joint joint1="ag95_right_knuckle" joint2="ag95_left_proximal_joint"
+           polycoef="0 1 0 0 0"/>
+  </equality>
+
+  <actuator>
+    <!-- 0=open, 255=closed.  The scale maps to AG95's 0..0.6524 rad range. -->
+    <general name="gripper_fingers" joint="ag95_right_knuckle" ctrlrange="0 255"
+             forcerange="-8 8" gainprm="0.026096 0 0"
+             biasprm="0 -10 -0.5"/>
+  </actuator>
+</mujoco>

@@ -58,3 +58,6 @@ class InferenceResult:
     fixed_diffusion_noise_seed: int | None = None
     request_id: int = 0
     image_enqueued: bool = False
+    normalized_chunk: np.ndarray | None = None
+    rtc_used: bool = False
+    inference_delay_steps: int = 0

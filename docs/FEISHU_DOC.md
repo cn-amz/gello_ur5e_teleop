@@ -2,6 +2,9 @@
 
 > 本文档覆盖 GELLO 物理臂遥操 UR5e 机械臂的全流程操作说明，包括硬件连接、验证标定、遥操作启动、数据采集及相机标定。
 
+> **技术常量以 [`docs/TECHNICAL_REFERENCE.md`](TECHNICAL_REFERENCE.md) 为唯一规范源。** 本文档只保留
+> 操作必需的信息；涉及具体数值、寄存器地址、限幅参数时请以该文档 §9 为准，不要在本文档重复维护这些表。
+
 ---
 
 ## 0. 系统概述与环境准备
@@ -314,14 +317,8 @@ python teleop/gello_teleop.py --target real --robot-ip 192.168.1.105
 - GELLO 动作实时映射到 UR5e
 - 按 **ESC**（无窗口模式敲 `x` + Enter）随时脱离，手臂停住
 
-**仿真 vs 真机接入参数对比：**
-
-| 参数 | 仿真 | 真机 |
-|------|------|------|
-| 对齐阈值 | 0.30 rad (17°) | REAL_ENGAGE_THRESHOLD = 10° |
-| 斜坡时间 | 1.0 s | REAL_ENGAGE_RAMP_TIME = 2.0 s |
-| 自动接入 | 是 | **否**（必须手动按 SPACE） |
-| 对齐基准 | UR5E_HOME | 机器人 getActualQ() 实测位姿 |
+仿真 vs 真机的接入参数（对齐阈值、斜坡时间、自动接入开关、对齐基准）对比见
+`TECHNICAL_REFERENCE.md §9.6`。
 
 ### 2.8 键盘控制
 
@@ -358,68 +355,31 @@ python teleop/gello_teleop.py --target real --robot-ip 192.168.1.105
 
 ### 2.10 安全限幅
 
-全部在 `teleop/real/config.py` 中可调。保守起步：
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| 关节速度 | 0.5 rad/s ≈ 29°/s | 单关节最大 |
-| 关节加速度 | 2.0 rad/s² | 单关节最大 |
-| 软限位 | ±170° | 比真实限位内缩 10° |
-| TCP 下限 | base 系 z ≥ 3 cm | 防撞桌面 |
-| 控制频率 | 50 Hz | 受 GELLO 读取速度限制 |
+全部在 `teleop/real/config.py` 中可调，保守起步。各限幅的当前值与说明见
+`TECHNICAL_REFERENCE.md §9.4`（关节速度 / 加速度 / 软限位 / TCP 下限 / 控制频率）。
 
 ### 2.11 SafetyFilter 七级流水线
 
-每个伺服目标必须经过 `teleop/real/safety.py` 的七级检查，**没有旁路**：
-
-| 级 | 检查 | 越限动作 |
-|---|------|----------|
-| 1 | NaN / None / 形状错 | 保持上一目标 |
-| 2 | 输入单帧跳变 > 预算 | 保持上一目标 |
-| 2b | 输入领先机器人 > 30° | **请求脱离** |
-| 3 | 输入失效 > 0.2s | **请求脱离** |
-| 4 | 速度 > 0.5 rad/s | 限幅 |
-| 5 | 加速度 > 2.0 rad/s² | 限幅 |
-| 6 | 超出软限位 | 裁剪到限位内 |
-| 7 | 预测 TCP 低于桌面 | 否决，保持上一目标 |
+每个伺服目标必须经过 `teleop/real/safety.py` 的七级检查（有效性 → 单帧跳变 → 跟踪
+滞后 → 输入失效 → 限速 → 限加速度 → 软限位 → TCP 地板否决），**没有旁路**。逐级明细
+与越限动作见 `TECHNICAL_REFERENCE.md §9.5`。
 
 ### 2.12 仿真 ↔ 真机关节约定
 
 **实测结论（2026-07-27）：MuJoCo menagerie 的 UR5e 关节零点与符号，与真实控制器 `getActualQ()` 完全一致。不需要任何 `SIM_TO_REAL_SIGN` / `SIM_TO_REAL_OFFSET`。**
 
-实测 `q = [-90.68, -89.41, -90.50, -90.11, 90.00, -0.04]°` 时：
-
-| 量 | x | y | z |
-|----|---|---|---|
-| MuJoCo 法兰 | -0.1398 | -0.4859 | +0.4886 |
-| RTDE getActualTCPPose() | -0.1417 | -0.4867 | +0.2026 |
-
-横向（xy）误差 0.21 cm，z 方向 28.6 cm 残差全在工具轴方向——这是示教器上配的 TCP 工具偏移（实测 286.0 mm），不是关节不匹配。
+实测数据与判定阈值（横向误差、TCP 工具偏移、check_hardware 判据）见
+`TECHNICAL_REFERENCE.md §9.8`。
 
 > **必须注意 base vs base_link 坐标系的坑：** menagerie 的 `base` body = URDF 的 `base` 系（带 180° Z 旋转），RTDE 报的是 `base_link` 系。两者差绕 Z 的 180°。只取 z 时没有影响，取 x/y 时必须补上这个旋转，否则结果偏 ~105 cm。
 
 ### 2.13 DH AG-100 夹爪
 
-| 参数 | 值 |
-|------|-----|
-| 协议 | Modbus-RTU, 115200 bps, slave 1 |
-| 位置范围 | 0（全闭）~ 1000（全开） |
-| 力范围 | 20-100（默认 30%） |
-| 速度范围 | 1-100（默认 50%） |
+- 协议：**Modbus-RTU，115200 bps，slave 1**（`/dev/dh_gripper`）
+- 位置范围：**0（全闭）~ 1000（全开）**；力 20-100、速度 1-100（%）
+- 寄存器地址、力/速度量程见 `TECHNICAL_REFERENCE.md §9.7`
 
-**关键寄存器：**
-
-| 寄存器 | 地址 | 功能 |
-|--------|------|------|
-| INITIALIZE | 0x0100 | 写 1 触发标定行程（手指会动！） |
-| FORCE | 0x0101 | 20-100 (%) |
-| POSITION | 0x0103 | 0-1000 |
-| SPEED | 0x0104 | 1-100 (%) |
-| INIT_STATUS | 0x0200 | 1=已标定 |
-| GRIP_STATUS | 0x0201 | 0 运动中 / 1 到位 / 2 夹住 / 3 掉落 |
-| POSITION_FB | 0x0202 | 0-1000 |
-
-**方向转换（只在一处做）：**
+**方向转换（只在一处做，`DHGripper.ctrl_255_to_position`）：**
 
 | | 开 | 闭 |
 |---|---|---|
@@ -433,6 +393,8 @@ python teleop/gello_teleop.py --target real --robot-ip 192.168.1.105
 1. **`setWatchdog` 不在 `connect()` 时注册**——它在 `arm_watchdog()` 中由 `start_loop()` 调用，在循环第一次迭代前。因为 GELLO 初始化（scan_bus + torque_disable）耗时 ~387ms，超过了 100ms 容错窗口。
 2. **WAITING 阶段 `RealBackend.hold()` 每帧 `keep_alive()`**——踢狗不携带目标，保活但不移动。
 3. **`servo_joints` 捕获返回值并计数**——状态行显示 `servo=` / `REJECTED=` / `kick=`。
+
+故障根因、诊断指纹与完整修复过程见 `TECHNICAL_REFERENCE.md §9.11`。
 
 ### 2.15 手柄遥操（无 GELLO 替代方案）
 

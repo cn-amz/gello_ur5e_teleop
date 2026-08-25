@@ -1,0 +1,14 @@
+# SmolVLA autonomy model and timing. The servo/control loop remains 50 Hz.
+# Change this one path to switch model packages. A relative path is resolved
+# relative to this YAML file; an explicit --models argument overrides it.
+models: /home/kaly-guo/CodeSpcae/gello_teleop/smolvla_edge_pick_banana_gripper_smolvla_50ep_015000steps_7d_rtc_20260818/onnx
+timing:
+  control_hz: 50
+  inference_hz: 2
+  execution_points: 25  # 25 points × 20 ms = 0.5 s between inferences
+
+# Optional child-process environment. ${CONDA_PREFIX} is expanded at startup.
+# cuda_child_environment still prepends the active environment's default CUDA
+# and cuDNN directories, so this block is only needed for custom library paths.
+environment:
+  LD_LIBRARY_PATH: "${CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cu13/lib:${CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cudnn/lib"

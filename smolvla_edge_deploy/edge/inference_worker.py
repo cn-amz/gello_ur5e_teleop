@@ -9,6 +9,7 @@ import queue as stdlib_queue
 import threading
 import time
 import traceback
+from typing import Mapping
 
 import numpy as np
 
@@ -292,8 +293,15 @@ def _worker_main(
         noise_source = FixedDiffusionNoise(
             fixed_diffusion_noise_seed, runtime.CHUNK, runtime.MAX_ACTION_DIM
         )
-        status.put(("ready", None))
+        rtc_support = runtime.rtc_support()
+        control_dt_ns = int(round(
+            1_000_000_000 / float(runtime.cfg.get("fps", 50))
+        ))
+        status.put(("ready", {"rtc": rtc_support}))
         consumed_sequence = 0
+        previous_normalized = None
+        previous_observed_ns = None
+        latency_estimate_ns = 0
         while not stop_event.is_set():
             snapshot = observations.snapshot_after(consumed_sequence)
             if snapshot is None:
@@ -301,12 +309,38 @@ def _worker_main(
                 continue
             consumed_sequence, request = snapshot
             started_ns = time.monotonic_ns()
-            chunk = runtime.compute_action_chunk(
-                request.observation.cam1.rgb,
-                request.observation.cam2.rgb,
-                request.observation.state,
-                noise=noise_source.for_inference(),
-            )
+            inference_delay = 0
+            previous_leftover = previous_normalized
+            if previous_observed_ns is not None:
+                consumed = max(0, int(round(
+                    (request.observation.observed_ns - previous_observed_ns)
+                    / control_dt_ns
+                )))
+                if previous_normalized is not None:
+                    previous_leftover = previous_normalized[min(consumed, len(previous_normalized)):]
+                inference_delay = max(0, int(np.ceil(
+                    latency_estimate_ns / control_dt_ns
+                )))
+            if rtc_support.get("model_rtc"):
+                normalized, chunk = runtime.compute_action_chunk_full(
+                    request.observation.cam1.rgb,
+                    request.observation.cam2.rgb,
+                    request.observation.state,
+                    noise=noise_source.for_inference(),
+                    prev_chunk_left_over=previous_leftover,
+                    inference_delay=inference_delay,
+                )
+            else:
+                chunk = runtime.compute_action_chunk(
+                    request.observation.cam1.rgb,
+                    request.observation.cam2.rgb,
+                    request.observation.state,
+                    noise=noise_source.for_inference(),
+                )
+                normalized = None
+            previous_normalized = normalized
+            previous_observed_ns = request.observation.observed_ns
+            latency_estimate_ns = max(0, time.monotonic_ns() - started_ns)
             image_enqueued = _record_inference_images(image_recorder, request)
             replace_latest(
                 results,
@@ -322,6 +356,9 @@ def _worker_main(
                     fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
                     request_id=request.request_id,
                     image_enqueued=image_enqueued,
+                    normalized_chunk=normalized,
+                    rtc_used=bool(rtc_support.get("model_rtc")),
+                    inference_delay_steps=inference_delay,
                 ),
             )
     except BaseException:
@@ -367,6 +404,7 @@ class InferenceWorkerHandle:
         self._stop_event = stop_event
         self._image_drain_state = image_drain_state
         self._ready = False
+        self.rtc_support = {}
 
     def submit(self, request):
         if not isinstance(request, InferenceRequest):
@@ -391,6 +429,8 @@ class InferenceWorkerHandle:
             raise RuntimeError(f"inference worker startup failed:\n{payload}")
         if kind != "ready":
             raise RuntimeError(f"inference worker returned unknown status {kind!r}")
+        if isinstance(payload, dict):
+            self.rtc_support = dict(payload.get("rtc", {}))
         self._ready = True
         return True
 
@@ -404,6 +444,8 @@ class InferenceWorkerHandle:
         if kind == "error":
             raise RuntimeError(f"inference worker failed:\n{payload}")
         if kind == "ready":
+            if isinstance(payload, dict):
+                self.rtc_support = dict(payload.get("rtc", {}))
             self._ready = True
             return
         raise RuntimeError(f"inference worker returned unknown status {kind!r}")
@@ -432,6 +474,7 @@ def start_inference_worker(
     models_dir: Path,
     fixed_diffusion_noise_seed: int | None = None,
     runtime_package_path: Path | None = None,
+    runtime_environment: Mapping[str, str] | None = None,
 ):
     """Launch a latest-only CUDA worker without sharing controller objects."""
     context = mp.get_context("spawn")
@@ -463,7 +506,10 @@ def start_inference_worker(
     # provider, so pass it through the process environment at launch time.
     try:
         with _CHILD_LAUNCH_LOCK:
-            with temporary_environment(cuda_child_environment(os.environ)):
+            child_base = dict(os.environ)
+            if runtime_environment:
+                child_base.update({str(k): str(v) for k, v in runtime_environment.items()})
+            with temporary_environment(cuda_child_environment(child_base)):
                 process.start()
     except BaseException:
         observations.close()

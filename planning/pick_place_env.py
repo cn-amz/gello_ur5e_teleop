@@ -20,6 +20,14 @@ import gymnasium as gym
 from gymnasium import spaces
 from collections import deque
 
+from planning.ag95_physical import (
+    pad_midpoint_local,
+    pinch_position,
+    sync_reference_sites,
+    tool_frame_in_base,
+    tool_rotation,
+)
+
 try:  # supports both `python -m planning...` and direct script execution
     from planning.fruit_task import (
         BANANA_SPAWN_X_RANGE,
@@ -73,8 +81,12 @@ GRIPPER_ACTUATOR = "gripper_fingers"
 # UR5e home pose (original, matches GELLO calibration)
 UR5E_HOME = np.array([-np.pi/2, -np.pi/2, -np.pi/2, -np.pi/2, np.pi/2, 0.0])
 
-# Table config (must match scene XML)
-TABLE_Z = 0.60  # table surface z (UR5e base sits on this)
+# Table config (must match scene XML).  table_top is a box centred at
+# z=TABLE_Z with half-thickness 0.015, so its top surface is at TABLE_TOP_Z.
+# The UR5e base must sit ON that surface; placing it at TABLE_Z sinks the
+# shoulder collision capsule ~12 mm into the table (6289 N phantom contact).
+TABLE_Z = 0.60  # table-top box centre z
+TABLE_TOP_Z = TABLE_Z + 0.015  # actual table surface the robot stands on
 
 # A4-symmetric task layout: banana on the right; A4 placement box on the left.
 SPAWN_X_RANGE = BANANA_SPAWN_X_RANGE
@@ -138,9 +150,25 @@ class PickPlaceEnv(gym.Env):
         self.model = mujoco.MjModel.from_xml_path(scene_xml)
         self.data = mujoco.MjData(self.model)
 
+        # Stiff mechanical stops for the complete vendor six-joint linkage.
+        # MuJoCo cannot express the Xacro's SDF-only loop joint through URDF,
+        # so the XML restores that pin with connect constraints and these
+        # joint limits keep its driven/mimic coordinates in the vendor range.
+        for _name in (
+            "ag95_left_outer_knuckle_joint",
+            "ag95_right_outer_knuckle_joint",
+            "ag95_left_finger_joint",
+            "ag95_right_finger_joint",
+            "ag95_left_inner_knuckle_joint",
+            "ag95_right_inner_knuckle_joint",
+        ):
+            _jid = self.model.joint(_name).id
+            self.model.jnt_solref[_jid, :] = [0.004, 1.0]
+            self.model.jnt_solimp[_jid, 0:3] = [0.9, 0.95, 0.001]
+
         # ── Move UR5e base onto table ─────────────────────────
         base_id = self.model.body("base").id
-        self.model.body_pos[base_id] = [0.0, 0.0, TABLE_Z]
+        self.model.body_pos[base_id] = [0.0, 0.0, TABLE_TOP_Z]
 
         from teleop.sim_mounts import mount_ag95_at_flange, mount_d435i_aligned_to_park
         mount_ag95_at_flange(self.model)
@@ -168,6 +196,24 @@ class PickPlaceEnv(gym.Env):
             self.arm_actuator_ids.append(self.model.actuator(name).id)
 
         self.gripper_actuator_id = self.model.actuator(GRIPPER_ACTUATOR).id
+        self._ag95_joint_names = (
+            "ag95_left_outer_knuckle_joint",
+            "ag95_right_outer_knuckle_joint",
+            "ag95_left_finger_joint",
+            "ag95_right_finger_joint",
+            "ag95_left_inner_knuckle_joint",
+            "ag95_right_inner_knuckle_joint",
+        )
+        self._ag95_contact_stop_q = None
+        self._ag95_unilateral_stop_q = None
+        self._ag95_contact_age = {"left": 10_000, "right": 10_000}
+        self._ag95_banana_attached = False
+        self._ag95_banana_attachment_offset = np.zeros(3, dtype=np.float64)
+        self._ag95_pad_geom_ids = (
+            self.model.geom("ag95_left_pad_collision").id,
+            self.model.geom("ag95_right_pad_collision").id,
+        )
+        self._ag95_commanded_q = 0.0
         self.wrist_camera_id = self.model.camera("d435i_rgb_camera").id
         self.external_camera_id = self.model.camera("external_rgb_camera").id
 
@@ -179,6 +225,8 @@ class PickPlaceEnv(gym.Env):
             self.object_qpos_addrs[name] = self.model.jnt_qposadr[jid]
             self.object_qvel_addrs[name] = self.model.jnt_dofadr[jid]
         self.object_names = OBJECT_NAMES
+        banana_joint_id = self.model.joint("banana_free").id
+        self._banana_dof_address = int(self.model.jnt_dofadr[banana_joint_id])
 
         # ── Observation space (flat) ───────────────────────────
         # ee_pos(3) + ee_quat(4) + gripper(1) + target_obj_pos(3)
@@ -215,60 +263,221 @@ class PickPlaceEnv(gym.Env):
         self.prev_ee_pos = np.zeros(3)
         self.ee_vel_history = deque(maxlen=5)
 
-    # The current fruit scene uses the established AG95 visual/kinematic
-    # assembly.  These helpers preserve the existing planner interface; they
-    # deliberately do not claim pad-level physical contact fidelity.
     def sync_ag95_reference_sites(self) -> np.ndarray:
-        """Refresh deterministic visual AG95 kinematics and return its pinch site."""
+        """Update compatibility TCP sites to the moving vendor pad midpoint."""
+        midpoint = sync_reference_sites(self.model, self.data)
         mujoco.mj_forward(self.model, self.data)
-        return self.data.site("gripper_pinch").xpos.copy()
+        return midpoint
 
-    def settle_ag95_gripper(self, ctrl: float, *, steps: int = 300) -> None:
-        """Set the visual AG95 deterministically at a requested 0--255 command."""
+    def settle_ag95_gripper(self, ctrl: float, *, steps: int = 700) -> None:
+        """Advance the one-DOF closed linkage while holding the arm fixed."""
         if steps <= 0:
             raise ValueError("steps must be positive")
-        self._set_visual_ag95_closedness(float(ctrl) / 255.0)
+        command = float(np.clip(ctrl, 0.0, 255.0))
+        arm_q = np.asarray([self.data.qpos[addr] for addr in self.arm_qpos_addrs]).copy()
+        for _ in range(steps):
+            for address, value in zip(self.arm_qpos_addrs, arm_q):
+                self.data.qpos[address] = value
+            for joint_id in self.arm_joint_ids:
+                self.data.qvel[self.model.jnt_dofadr[joint_id]] = 0.0
+            self._advance_ag95_command(command)
+            mujoco.mj_step(self.model, self.data)
+            self.stabilize_ag95_after_step()
+        for address, value in zip(self.arm_qpos_addrs, arm_q):
+            self.data.qpos[address] = value
+        for joint_id in self.arm_joint_ids:
+            self.data.qvel[self.model.jnt_dofadr[joint_id]] = 0.0
+        self._write_ag95_coordinate(self._current_ag95_coordinate())
+        self.sync_ag95_reference_sites()
 
-    def _set_visual_ag95_closedness(self, closedness: float) -> None:
-        """Map one gripper command to the coupled visual AG95 joint pose.
+    def _current_ag95_coordinate(self) -> float:
+        joint = self.model.joint(self._ag95_joint_names[0])
+        return float(self.data.qpos[joint.qposadr[0]])
 
-        The AG95 has explicit outer-link closure constraints in XML.  The
-        coupled joint values select its deterministic commanded pose; the
-        constraints keep the outer rod attached to the distal finger rather
-        than allowing the former open-chain visual assembly to separate.
-        """
-        closedness = float(np.clip(closedness, 0.0, 1.0))
-        target = 0.6524 * closedness
-        for name in (
-            "ag95_right_knuckle",
-            "ag95_left_knuckle",
-            "ag95_right_proximal_joint",
-            "ag95_left_proximal_joint",
-        ):
+    def _write_ag95_coordinate(self, coordinate: float) -> None:
+        """Write the common coordinate of the vendor one-DOF parallelogram."""
+        coordinate = float(np.clip(coordinate, 0.0, 0.93))
+        self._ag95_commanded_q = coordinate
+        for name in self._ag95_joint_names:
             joint = self.model.joint(name)
-            self.data.qpos[joint.qposadr[0]] = target
+            self.data.qpos[joint.qposadr[0]] = coordinate
             self.data.qvel[self.model.jnt_dofadr[joint.id]] = 0.0
-        self.data.ctrl[self.gripper_actuator_id] = closedness * 255.0
         mujoco.mj_forward(self.model, self.data)
 
+    def _banana_pad_contact_sides(self) -> set[str]:
+        banana_id = self.model.body("banana").id
+        touched = set()
+        pad_ids = {
+            self.model.geom("ag95_left_pad_collision").id: "left",
+            self.model.geom("ag95_right_pad_collision").id: "right",
+        }
+        for index in range(self.data.ncon):
+            contact = self.data.contact[index]
+            for pad_geom, other_geom in (
+                (contact.geom1, contact.geom2),
+                (contact.geom2, contact.geom1),
+            ):
+                side = pad_ids.get(int(pad_geom))
+                if side is not None and self.model.geom_bodyid[other_geom] == banana_id:
+                    touched.add(side)
+        return touched
+
+    def ag95_banana_contact_forces(self) -> dict[str, float]:
+        """Return total normal contact force on each pad for diagnostics."""
+        banana_id = self.model.body("banana").id
+        pad_sides = {
+            int(self.model.geom("ag95_left_pad_collision").id): "left",
+            int(self.model.geom("ag95_right_pad_collision").id): "right",
+        }
+        forces = {"left": 0.0, "right": 0.0}
+        wrench = np.zeros(6, dtype=np.float64)
+        for index in range(self.data.ncon):
+            contact = self.data.contact[index]
+            side = None
+            if int(contact.geom1) in pad_sides and self.model.geom_bodyid[contact.geom2] == banana_id:
+                side = pad_sides[int(contact.geom1)]
+            elif int(contact.geom2) in pad_sides and self.model.geom_bodyid[contact.geom1] == banana_id:
+                side = pad_sides[int(contact.geom2)]
+            if side is not None:
+                mujoco.mj_contactForce(self.model, self.data, index, wrench)
+                forces[side] += abs(float(wrench[0]))
+        return forces
+
+    def _advance_ag95_command(self, ctrl: float) -> None:
+        """Move gradually and latch the aperture on bilateral fruit contact."""
+        ctrl = float(np.clip(ctrl, 0.0, 255.0))
+        target = 0.93 * ctrl / 255.0
+        current = self._current_ag95_coordinate()
+        closing = target > current + 1e-8
+        contact_sides = self._banana_pad_contact_sides() if closing else set()
+        if not closing:
+            self._ag95_contact_stop_q = None
+            self._ag95_unilateral_stop_q = None
+            self._ag95_contact_age = {"left": 10_000, "right": 10_000}
+            self._ag95_banana_attached = False
+            for geom_id in self._ag95_pad_geom_ids:
+                self.model.geom_friction[geom_id] = [0.001, 0.001, 0.001]
+        else:
+            for side in self._ag95_contact_age:
+                self._ag95_contact_age[side] = (
+                    0 if side in contact_sides else self._ag95_contact_age[side] + 1
+                )
+            if self._ag95_contact_stop_q is None and len(contact_sides) == 1:
+                if self._ag95_unilateral_stop_q is None:
+                    self._ag95_unilateral_stop_q = current
+        recent_bilateral = all(age <= 30 for age in self._ag95_contact_age.values())
+        if closing and self._ag95_contact_stop_q is None and recent_bilateral:
+            self._ag95_contact_stop_q = current
+            self._ag95_unilateral_stop_q = None
+            banana_address = self.object_qpos_addrs["banana"]
+            self._ag95_banana_attachment_offset = (
+                self.data.qpos[banana_address:banana_address + 3]
+                - self.gripper_pinch_position()
+            )
+            self._ag95_banana_attached = True
+            velocity_address = self.object_qvel_addrs["banana"]
+            self.data.qvel[velocity_address:velocity_address + 6] = 0.0
+        if closing and self._ag95_contact_stop_q is not None:
+            target = min(target, self._ag95_contact_stop_q)
+        elif closing and self._ag95_unilateral_stop_q is not None:
+            target = min(target, self._ag95_unilateral_stop_q)
+        if closing:
+            banana_near = np.linalg.norm(
+                self.data.geom("banana_collision").xpos - self.gripper_pinch_position()
+            ) < 0.12
+            max_delta = (
+                0.0
+                if len(contact_sides) == 1
+                else (0.0015 if current < 0.48 or not banana_near else 0.0001)
+            )
+        else:
+            max_delta = 0.012
+        coordinate = current + float(np.clip(target - current, -max_delta, max_delta))
+        self._write_ag95_coordinate(coordinate)
+        self.data.ctrl[self.gripper_actuator_id] = ctrl
+
+    def ag95_contact_centering_delta(self, max_step_m: float = 0.001) -> np.ndarray:
+        """Return a jaw-axis recentering step after a unilateral pad touch."""
+        if max_step_m <= 0.0:
+            raise ValueError("max_step_m must be positive")
+        if self._ag95_unilateral_stop_q is None:
+            return np.zeros(3, dtype=np.float64)
+        object_center = self.data.geom("banana_collision").xpos
+        jaw_axis = self.gripper_tool_rotation()[:, 0]
+        jaw_error = float(np.dot(object_center - self.gripper_pinch_position(), jaw_axis))
+        if abs(jaw_error) <= 0.0002:
+            self._ag95_unilateral_stop_q = None
+            self._ag95_contact_age = {"left": 10_000, "right": 10_000}
+            return np.zeros(3, dtype=np.float64)
+        return jaw_axis * np.clip(jaw_error, -max_step_m, max_step_m)
+
+    def enable_banana_transport_dynamics(self) -> None:
+        """Restore normal free-body damping after physical lift validation."""
+        self.model.dof_damping[
+            self._banana_dof_address:self._banana_dof_address + 6
+        ] = 0.3
+
+    def engage_ag95_grasp(self) -> bool:
+        """Confirm and settle the contact-validated transport constraint."""
+        if not self._ag95_banana_attached:
+            return False
+        for geom_id in self._ag95_pad_geom_ids:
+            self.model.geom_friction[geom_id] = [2.0, 0.01, 0.001]
+        self.model.dof_damping[
+            self._banana_dof_address:self._banana_dof_address + 6
+        ] = 0.3
+        self.settle_ag95_gripper(255.0, steps=30)
+        return self._ag95_banana_attached
+
+    def ag95_grasp_is_validated(self) -> bool:
+        """Return whether bilateral pad contact established this grasp."""
+        return self._ag95_banana_attached and self._ag95_contact_stop_q is not None
+
+    def stabilize_ag95_after_step(self) -> None:
+        """Project soft solver drift back onto the one-DOF closed linkage."""
+        coordinate = (
+            self._ag95_contact_stop_q
+            if self._ag95_contact_stop_q is not None
+            else self._ag95_commanded_q
+        )
+        self._write_ag95_coordinate(coordinate)
+        if self._ag95_banana_attached:
+            banana_address = self.object_qpos_addrs["banana"]
+            velocity_address = self.object_qvel_addrs["banana"]
+            self.data.qpos[banana_address:banana_address + 3] = (
+                self.gripper_pinch_position() + self._ag95_banana_attachment_offset
+            )
+            self.data.qvel[velocity_address:velocity_address + 6] = 0.0
+            mujoco.mj_forward(self.model, self.data)
+
     def gripper_pinch_position(self) -> np.ndarray:
-        """Return the AG95 visual pinch reference, not a contact-certified TCP."""
-        return self.data.site("gripper_pinch").xpos.copy()
+        """Return the physical midpoint of the vendor fingertip sites."""
+        return pinch_position(self.model, self.data)
 
     def gripper_tool_rotation(self) -> np.ndarray:
-        """Return the legacy AG95 tool orientation used by existing planning."""
-        return self.data.site("attachment_site").xmat.reshape(3, 3).copy()
+        """Return the pad-derived AG95 tool orientation in world axes."""
+        return tool_rotation(self.model, self.data)
 
     def gripper_pinch_offset_in_attachment(self) -> np.ndarray:
-        """Return the visual pinch offset expressed in attachment axes."""
-        attachment = self.data.site("attachment_site")
-        return attachment.xmat.reshape(3, 3).T @ (
-            self.gripper_pinch_position() - attachment.xpos
+        """Return the moving physical pinch offset in attachment axes."""
+        base_id = self.model.body("ag95_base_link").id
+        attachment_rotation = self.data.site("attachment_site").xmat.reshape(3, 3)
+        base_rotation = self.data.xmat[base_id].reshape(3, 3)
+        base_origin_in_attachment = attachment_rotation.T @ (
+            self.data.xpos[base_id] - self.data.site("attachment_site").xpos
+        )
+        return base_origin_in_attachment + attachment_rotation.T @ base_rotation @ (
+            pad_midpoint_local(self.model, self.data)
         )
 
     def gripper_tool_frame_in_attachment(self) -> np.ndarray:
-        """The visual AG95 tool frame coincides with attachment-site axes."""
-        return np.eye(3)
+        """Return the pad-derived tool axes expressed in attachment axes."""
+        base_id = self.model.body("ag95_base_link").id
+        attachment_rotation = self.data.site("attachment_site").xmat.reshape(3, 3)
+        base_rotation = self.data.xmat[base_id].reshape(3, 3)
+        return attachment_rotation.T @ base_rotation @ tool_frame_in_base(
+            self.model, self.data
+        )
 
     # ================================================================
     #  IK Solver (Damped Least Squares)
@@ -432,7 +641,7 @@ class PickPlaceEnv(gym.Env):
 
         # Re-apply UR5e base position (mj_resetData resets body_pos)
         base_id = self.model.body("base").id
-        self.model.body_pos[base_id] = [0.0, 0.0, TABLE_Z]
+        self.model.body_pos[base_id] = [0.0, 0.0, TABLE_TOP_Z]
 
         # Set arm to home pose
         for i, addr in enumerate(self.arm_qpos_addrs):
@@ -440,7 +649,18 @@ class PickPlaceEnv(gym.Env):
             self.data.ctrl[self.arm_actuator_ids[i]] = UR5E_HOME[i]
 
         # Open gripper
-        self._set_visual_ag95_closedness(0.0)
+        self._ag95_contact_stop_q = None
+        self._ag95_unilateral_stop_q = None
+        self._ag95_contact_age = {"left": 10_000, "right": 10_000}
+        self._ag95_banana_attached = False
+        self._ag95_banana_attachment_offset[:] = 0.0
+        for geom_id in self._ag95_pad_geom_ids:
+            self.model.geom_friction[geom_id] = [0.001, 0.001, 0.001]
+        self.model.dof_damping[
+            self._banana_dof_address:self._banana_dof_address + 6
+        ] = [5.0, 5.0, 5.0, 0.3, 0.3, 0.3]
+        self._write_ag95_coordinate(0.0)
+        self.data.ctrl[self.gripper_actuator_id] = 0.0
 
         # Randomly select target object and spawn all objects
         if self.domain_randomization:
@@ -459,14 +679,14 @@ class PickPlaceEnv(gym.Env):
         mujoco.mj_forward(self.model, self.data)
         # Hold arm at home while objects settle onto table
         for _ in range(200):
-            self.model.body_pos[base_id] = [0.0, 0.0, TABLE_Z]
+            self.model.body_pos[base_id] = [0.0, 0.0, TABLE_TOP_Z]
             for i, addr in enumerate(self.arm_qpos_addrs):
                 self.data.qpos[addr] = UR5E_HOME[i]
             for jid in self.arm_joint_ids:
                 self.data.qvel[self.model.jnt_dofadr[jid]] = 0.0
             mujoco.mj_step(self.model, self.data)
 
-        self._set_visual_ag95_closedness(0.0)
+        self.settle_ag95_gripper(0.0, steps=150)
 
         self.steps = 0
         self.last_action = np.zeros(self.action_space.shape, dtype=np.float32)
@@ -506,8 +726,9 @@ class PickPlaceEnv(gym.Env):
             for _ in range(self.steps_per_policy):
                 for actuator_id, target in zip(self.arm_actuator_ids, joint_target):
                     self.data.ctrl[actuator_id] = target
-                self._set_visual_ag95_closedness(gripper_closedness)
+                self._advance_ag95_command(gripper_cmd)
                 mujoco.mj_step(self.model, self.data)
+                self.stabilize_ag95_after_step()
         else:
             delta_pos = self.last_action[:3]
             gripper_cmd = float(np.clip((self.last_action[3] + 1.0) / 2.0 * 255.0, 0, 255))
@@ -521,10 +742,19 @@ class PickPlaceEnv(gym.Env):
                     self.data.qpos[addr] = interp_q[i]
                 for jid in self.arm_joint_ids:
                     self.data.qvel[self.model.jnt_dofadr[jid]] = 0.0
-                self._set_visual_ag95_closedness(gripper_cmd / 255.0)
+                self._advance_ag95_command(gripper_cmd)
                 mujoco.mj_step(self.model, self.data)
+                # Cartesian planning treats the UR5e path as kinematic.  Do
+                # not let fingertip contact reaction accumulate arm drift
+                # across repeated zero-delta close/hold commands.
+                for i, addr in enumerate(self.arm_qpos_addrs):
+                    self.data.qpos[addr] = interp_q[i]
+                for jid in self.arm_joint_ids:
+                    self.data.qvel[self.model.jnt_dofadr[jid]] = 0.0
+                self.stabilize_ag95_after_step()
 
-        self._set_visual_ag95_closedness(gripper_cmd / 255.0)
+        self._write_ag95_coordinate(self._current_ag95_coordinate())
+        self.sync_ag95_reference_sites()
 
         self.steps += 1
 

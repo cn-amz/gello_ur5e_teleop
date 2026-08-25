@@ -5,6 +5,7 @@
 #                              #  - CUDA 12.x -> onnxruntime-gpu 1.17-1.20
 #                              #  - CUDA 13  -> onnxruntime-gpu >=1.21
 #   numpy
+pyyaml                 # optional autonomy timing YAML (--config)
 #
 # Optional (TensorRT engines, faster):
 #   tensorrt                     # version must match your installed TensorRT + CUDA

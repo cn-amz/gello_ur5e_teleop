@@ -270,6 +270,31 @@ servoJ 的目标**，MuJoCo 手臂和物理手臂不一致就说明真出了问�
 Git 提交**。代码入口只接收该目录的路径。当前任务严格固定为“香蕉 → 白纸”；执行前不要
 改变香蕉、白纸、腕部相机或外置相机的位置。
 
+普通模型和 RTC 模型共用同一条命令。推荐直接修改 YAML 中的 `models:`；因此不需要
+`export SMOLVLA_MODELS`。程序根据 `g2_denoise.onnx` 的输入签名自动选择 `legacy` 或 `rtc`。
+YAML 的 `environment:` 也会注入 runtime 自检和推理子进程；示例已配置 CUDA/cuDNN 的
+`LD_LIBRARY_PATH`，因此不需要额外 export 动态库路径：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --config smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml \
+  --execute --confirm-fixed-task
+```
+
+启动日志必须显示 `model_mode=rtc` 才表示使用了模型内 RTC；旧 ONNX 显示
+`model_mode=legacy` 并保留原有 fallback 拼接。RTC 运行审计还应包含 `rtc_used=true` 和
+`inference_delay_steps`。RTC 模型第一次使用前应在目标 RTX 4060 上重新构建 TensorRT engine；
+engine 不要从训练服务器直接复制。
+
+```bash
+python smolvla_edge_deploy/edge/build_engines.py \
+  --models /path/to/model/onnx \
+  --out smolvla_edge_deploy/engines_rtc
+```
+
+先用 FP32 engine 做 self-test，再加 `--fp16` 构建性能版本；如果使用 CUDA
+Execution Provider，则不需要 engine 目录。
+
 模型观测通道已经固定，不能交换：`cam1` 是腕部 D435i RGB，`cam2` 是固定外置 RGB。
 模型动作是 50×7 的**关节目标**（6 个弧度关节 + 夹爪闭合度），不经过 IK。每一个实际
 关节目标仍会先经过 `RealBackend.step()` 和 `SafetyFilter`，不会有直接 `servoJ` 的路径。
@@ -292,10 +317,21 @@ python -m smolvla_edge_deploy.edge.autonomy \
   --models smolvla_edge_deploy/onnx
 ```
 
+如需主动设置推理频率和每次间隔的执行点数，使用 YAML（控制循环仍为 50 Hz）：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --config smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml
+```
+
+示例配置中的 `inference_hz: 2`、`execution_points: 25` 表示每 0.5 秒启动一次模型推理，
+而非降低机械臂的 50 Hz 执行频率。YAML 的 `models` 字段也指定模型目录；命令行显式给出
+`--models` 时覆盖 YAML。两者不一致时程序会拒绝启动。
+
 程序启动时，子进程会强制选择 `CUDAExecutionProvider`，并运行 ONNX 参考自测；没有 GPU、
 CUDA/cuDNN 加载失败或自测误差超限都会在连接机器人之前退出。每一份运行记录写到
 `autonomy_runs/run_*/events.jsonl`，dry-run 中的每个计划下发都标为
-`"would_send": true`。控制器最多等待 10 秒让该子进程完成模型加载；在收到 `ready` 前不
+`"would_send": true`。控制器最多等待 60 秒让该子进程完成模型加载；在收到 `ready` 前不
 连接 RTDE。此阶段按 `Ctrl+C` 仍会立即以 `operator_stop` 安全退出，不应把 ONNX 初始化中的
 子进程中断误判为模型故障。
 

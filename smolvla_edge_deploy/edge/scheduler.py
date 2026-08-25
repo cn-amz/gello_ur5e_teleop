@@ -194,6 +194,16 @@ class ActionChunkScheduler:
         )
         outgoing = self._active
         blend_ends_ns = dispatch_ns + self._BLEND_DURATION_NS
+        # A model with RTC guidance has already repaired the overlap in the
+        # denoising graph.  Re-blending its output here would apply a second,
+        # unrelated smoothing policy and can reintroduce jitter/lag.
+        if getattr(result, "rtc_used", False):
+            if not block.covers(dispatch_ns, dispatch_ns + self.control_dt_ns):
+                raise StaleActionChunk("RTC action chunk is stale at dispatch")
+            self._active = block
+            self._latest_observed_ns = block.observed_ns
+            self._next_block_id += 1
+            return ActionPublication(block.block_id, first_index, first_position)
         if not block.covers(dispatch_ns, blend_ends_ns):
             raise StaleActionChunk(
                 f"action chunk cannot cover 200 ms blend from index {first_index}"

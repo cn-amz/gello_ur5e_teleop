@@ -9,17 +9,54 @@
 
 ## 0. 一次性准备
 
+本节做两件事：**一次性环境准备**和**选定模型**。模型路径现在优先写在 YAML；使用 YAML
+时不需要 export `SMOLVLA_MODELS`。环境变量仍可作为旧命令的兼容方式。
+
 ```bash
+# 环境准备：与模型无关。若 YAML 已配置 environment.LD_LIBRARY_PATH，可不执行下面两行 export。
 conda activate smolvla_ur5e
 cd /home/kaly-guo/CodeSpcae/gello_teleop
-
-export SMOLVLA_MODELS=/home/kaly-guo/CodeSpcae/gello_teleop/smolvla_edge_deploy/onnx
-# CUDA 13 / cuDNN 9 are installed by pip inside this Conda environment.
-# The standalone runtime self-test needs them in the dynamic-linker path.
 export SMOLVLA_GPU_LIBS="$CONDA_PREFIX/lib/python3.12/site-packages/nvidia"
 export LD_LIBRARY_PATH="$SMOLVLA_GPU_LIBS/cu13/lib:$SMOLVLA_GPU_LIBS/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-test -f "$SMOLVLA_MODELS/deploy_config.json"
 ```
+
+当前示例 YAML 已包含 `environment.LD_LIBRARY_PATH`，并会在 runtime 自检和 CUDA 子进程启动
+前自动展开 `${CONDA_PREFIX}`；因此按 YAML 工作流可以跳过两个 CUDA 动态库 export。
+
+**模型选择（推荐 YAML）。** 修改
+`smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml` 中的 `models:` 即可换模型；确认该
+目录包含 `deploy_config.json`、`norm.npz`、`g1_prefix.onnx` 和 `g2_denoise.onnx`：
+
+```bash
+grep '^models:' smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml
+```
+
+换成其它任意模型的步骤：
+
+1. 找到新模型的输出目录，进入它的 `onnx/` 子目录；**不要**把 YAML 的 `models` 指向模型包
+   最外层目录或 checkpoint 目录。
+2. 确认该目录里有四个文件：`deploy_config.json`、`norm.npz`、`g1_prefix.onnx`、`g2_denoise.onnx`。
+3. 把 YAML 的 `models:` 改成这个 `onnx/` 子目录的绝对路径，再跑上面的 `grep` 验证路径。
+4. 是 RTC 还是旧模型**无需手动配置**：启动时端侧读 G2 图的输入签名自动判定，见下面说明。
+
+启动日志出现 `[Autonomy] model_mode=rtc`，表示检测到 `prev_chunk_left_over` 和
+`prev_chunk_mask` 两个输入（RTC 模型）；出现 `model_mode=legacy` 表示走旧模型兼容路径。
+两种模型下第 1、2、3、6 节的命令完全一样，无需任何改动。
+
+### 推理频率与执行点数（可选 YAML）
+
+控制/servo 循环固定为 50 Hz；默认每个控制点提交一次最新观测。若希望模型以 2 Hz 推理，
+使用 [`smolvla_autonomy_2hz.yaml`](../smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml)：
+
+```bash
+python -m smolvla_edge_deploy.edge.autonomy \
+  --config smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml
+```
+
+其中 `execution_points: 25` 表示每 25 个 20 ms 控制点（0.5 秒）启动一次推理；机械臂仍
+保持 50 Hz 执行。`inference_hz` 与 `execution_points` 必须和 `control_hz` 一致，否则
+程序在启动前拒绝配置。YAML 的 `models` 字段指定 ONNX 目录；若命令行同时给出
+`--models`，命令行优先。真机执行时在命令末尾继续加 `--execute --confirm-fixed-task`。
 
 执行前确认：香蕉、白纸和两台相机保持训练时的固定布局；UR5e 已上电、`RUNNING`、
 `NORMAL`、`Remote Control`；急停可立即触及；工作空间内没有人或障碍物。
@@ -30,7 +67,8 @@ test -f "$SMOLVLA_MODELS/deploy_config.json"
 不连接 RTDE，也不发送任何机械臂或夹爪指令**。
 
 ```bash
-python -m smolvla_edge_deploy.edge.runtime --models "$SMOLVLA_MODELS"
+python -m smolvla_edge_deploy.edge.runtime \
+  --config smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml
 ```
 
 仅当命令以 0 退出，且出现以下两行后，才进入下一步：
@@ -50,7 +88,8 @@ dry-run 会启动它自己的推理子进程，打开 D435i 与外置相机，�
 机械臂或夹爪**。
 
 ```bash
-python -m smolvla_edge_deploy.edge.autonomy --models "$SMOLVLA_MODELS"
+python -m smolvla_edge_deploy.edge.autonomy \
+  --config smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml
 ```
 
 不要用 `timeout` 包裹此命令，也不要在模型加载阶段提前按 `Ctrl+C`。等待它自然在 60 秒后以
@@ -58,7 +97,7 @@ python -m smolvla_edge_deploy.edge.autonomy --models "$SMOLVLA_MODELS"
 
 启动门控顺序如下：
 
-1. CUDA 子进程最多有 10 秒完成模型加载和 ONNX 自检；未 ready 前不连接 RTDE。
+1. CUDA 子进程最多有 60 秒完成模型加载和 ONNX 自检；未 ready 前不连接 RTDE。
 2. RTDE receive 建连后，最多等待 2 秒取得一对新鲜双相机帧；期间不 arm、不启动 watchdog、
    不下发动作。
 3. 只有两相机帧龄 ≤100 ms、两相机时间差 ≤50 ms 后，才进入 `armed`。
@@ -154,6 +193,9 @@ PY
 4. 确认没有 `sensor_not_ready`、`inference_timeout`、`backend_rejected` 或
    `controller_error` 事件结束本次运行，且 `dispatch` 节奏保持在约 20 ms。
 5. 将任何 floor-veto/hold 区间视为独立的安全事件；不能把它当作正常动作块混合正确的证据。
+6. RTC 模式下检查 `inference_result` 的 `rtc_used=true` 和
+   `inference_delay_steps`；RTC 模式不应依赖 200 ms smoothstep，连续性由模型 prefix guidance
+   保证。旧模型则应显示 `rtc_used=false`。
 
 通过条件：最终原因为 `runtime_timeout`，且日志中没有 `sensor_not_ready`、
 `inference_timeout`、`backend_rejected` 或 `controller_error`。dry-run 的 dispatch 事件必须带有
@@ -171,8 +213,9 @@ python -m smolvla_edge_deploy.edge.autonomy \
 
 该命令会在通过与 dry-run 相同的启动门控后创建 RTDE control interface，并以 50 Hz 执行。模型
 每次输出 50 个未来关节目标（1 秒视界）；当前 4060 的单块推理约 220–240 ms，调度器会跳过已
-过期的前 11–12 点。调度器按观测时刻的全局时间轴在动作点间插值，并在每次有效块切换时仅对六个
-关节目标进行恰好 200 ms 的平滑融合；夹爪仍按离散策略值和既有确认语义处理。每个实际目标仍经
+过期的前 11–12 点。legacy 模型按观测时刻的全局时间轴插值并进行 200 ms fallback 融合；RTC
+模型将未执行的归一化 action prefix 和实测推理延迟传回 G2，由模型完成 overlap guidance，端侧
+不再额外 smoothstep。夹爪仍按离散策略值和既有确认语义处理。每个实际目标仍经
 速度、加速度、关节限位、TCP 地面高度和机器人健康检查。
 
 任何异常立刻按 `Ctrl+C`；若有碰撞风险或姿态异常，优先使用实体急停。执行结束后先保存并检查
@@ -194,7 +237,38 @@ python -m smolvla_edge_deploy.edge.autonomy \
 手动启动。运行包默认写入 `/media/kaly-guo/gello_data/smolvla_diagnostics`；双相机 JPEG 仅在每轮
 推理完成时保存，预计占用约 30–120 MB/min。启动前确认该路径可写且空间充足。
 
-## 4. 查看录制结果（离线只读）
+## 4. 执行结束后的机器人回位
+
+自主执行停止后，先确认控制进程已退出、机器人处于 `NORMAL`，并确认 HOME
+路径无人员和障碍物。回位必须使用独立的 `moveJ` 复位脚本；不要用 `servoJ`
+或手工发送关节命令。
+
+先做只读预览（连接并读取当前关节，不运动、不操作夹爪）：
+
+```bash
+conda activate smolvla_ur5e
+cd /home/kaly-guo/CodeSpcae/gello_teleop
+python -m teleop.real.reset_robot
+```
+
+确认打印的目标为配对的 UR5e HOME：
+`[-90°, -90°, -90°, -90°, +90°, 0°]`，且急停在手边后，再执行真实回位。
+该命令会以保守默认速度通过 `moveJ` 回 HOME，运动成功后才打开 DH 夹爪：
+
+```bash
+python -m teleop.real.reset_robot --execute
+```
+
+默认只等待夹爪完全打开最多 5 秒；可按现场情况调整，例如：
+
+```bash
+python -m teleop.real.reset_robot --execute --settle 8
+```
+
+如果 `moveJ` 失败，脚本不会发送夹爪打开命令；按 `Ctrl+C` 会释放 RTDE 和夹爪连接。
+回位完成并确认夹爪张开后，才开始下一次模型执行或录制。
+
+## 5. 查看录制结果（离线只读）
 
 停止真机执行后，以下命令只读取最新运行包并把分析报告写入 `/tmp`；不会连接或控制 RTDE、相机、
 夹爪或推理工作进程。`measured_q` 经正运动学重建的是实际 `gripper_pinch` TCP，坐标为真实 UR5e
@@ -235,26 +309,26 @@ print(np.load(root + "/control.npz")["filtered_joint_target"].shape)
 PY
 ```
 
-## 5. 闭环往复诊断（仅由操作员手动短时执行）
+## 6. 闭环往复诊断（仅由操作员手动短时执行）
 
 仅当第 1、2 节通过后，才可在**相同初始姿态**下逐条运行以下三个短时真机试验。每次开始前确认
 急停可触及；任一异常立即按 `Ctrl+C`，有碰撞风险时优先实体急停。下面的命令不会自动执行，也不应
 由脚本、定时器或远程会话代为启动；操作员只在现场确认后手动运行一条，并在停止、归位和审计完成前
 不得开始下一条。
 
-随机基线（保留默认每次随机扩散噪声）：
+稳定基线（默认在一个 worker 生命周期内复用 seed `0` 的扩散噪声）：
 
 ```bash
 python -m smolvla_edge_deploy.edge.autonomy \
   --models "$SMOLVLA_MODELS" --execute --confirm-fixed-task
 ```
 
-固定噪声（只改变扩散噪声，使用 seed 0）：
+随机重采样对照（只改变扩散噪声；每次推理重新采样）：
 
 ```bash
 python -m smolvla_edge_deploy.edge.autonomy \
   --models "$SMOLVLA_MODELS" --execute --confirm-fixed-task \
-  --fixed-diffusion-noise-seed 0
+  --fresh-diffusion-noise
 ```
 
 伺服保持（只改变下发模式；夹爪被禁用）：
@@ -273,8 +347,9 @@ rg -n '"event": "(inference_result|dispatch|servo_hold_dispatch)"' \
   "$latest/events.jsonl"
 ```
 
-判读：随机基线与固定噪声之间若往复明显减弱，优先怀疑采样随机性；两者均往复而保持模式稳定，优先
-怀疑动作块调度/下发闭环；保持模式仍异常则停止执行并检查机器人、传感器和安全链路。保持模式只能出现
+判读：若随机重采样对照比稳定基线明显更差，说明已隔离出扩散采样造成的执行抖动；保持稳定基线作为正常
+执行配置。两者均往复而保持模式稳定时，优先怀疑策略闭环输入、时间语义或动作表示；保持模式仍异常则
+停止执行并检查机器人、传感器和安全链路。保持模式只能出现
 `servo_hold_dispatch`，不得把它的结果当作正常 `dispatch` 动作执行的证据。
 
 ## 禁止事项

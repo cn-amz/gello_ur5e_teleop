@@ -12,6 +12,7 @@ from pathlib import Path
 import signal
 import threading
 import time
+import os
 from typing import Callable, Sequence
 
 import numpy as np
@@ -33,6 +34,10 @@ CAMERA_MAX_SKEW_NS = 50_000_000
 DEFAULT_RUNTIME_PACKAGE_ROOT = Path(
     "/media/kaly-guo/gello_data/smolvla_diagnostics"
 )
+# Reusing one latent across a worker makes successive action chunks comparable.
+# Fresh sampling every inference was measured to add block-to-block movement.
+DEFAULT_FIXED_DIFFUSION_NOISE_SEED = 0
+DEFAULT_CONTROL_HZ = 50.0
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SCENE_XML = _PROJECT_ROOT / "scenes" / "scene_ur5e_gripper.xml"
@@ -107,8 +112,10 @@ def build_parser():
             "dry-run: cameras and RTDE receive only, with no arm or gripper command."
         )
     )
-    parser.add_argument("--models", type=Path, required=True,
-                        help="directory containing deploy_config.json and ONNX weights")
+    parser.add_argument("--models", type=Path, default=None,
+                        help="directory containing deploy_config.json and ONNX weights; overrides YAML")
+    parser.add_argument("--config", type=Path, default=None,
+                        help="optional YAML run config (inference_hz/execution_points)")
     parser.add_argument("--execute", action="store_true",
                         help="allow physical motion after all startup gates pass")
     parser.add_argument("--confirm-fixed-task", action="store_true",
@@ -119,7 +126,20 @@ def build_parser():
                         help="stable V4L2 path for cam2 (the fixed external RGB camera)")
     parser.add_argument("--log-dir", type=Path, default=Path("autonomy_runs"),
                         help="directory where per-run JSONL audit logs are written")
-    parser.add_argument("--fixed-diffusion-noise-seed", type=int, default=None)
+    noise_group = parser.add_mutually_exclusive_group()
+    noise_group.add_argument(
+        "--fixed-diffusion-noise-seed",
+        type=int,
+        default=DEFAULT_FIXED_DIFFUSION_NOISE_SEED,
+        help="reuse one diffusion-noise sample for this worker (default: 0)",
+    )
+    noise_group.add_argument(
+        "--fresh-diffusion-noise",
+        action="store_const",
+        const=None,
+        dest="fixed_diffusion_noise_seed",
+        help="draw a new diffusion-noise sample for every inference (diagnostic)",
+    )
     parser.add_argument("--diagnostic-servo-hold", action="store_true")
     parser.add_argument("--record-runtime-package", action="store_true")
     parser.add_argument(
@@ -128,6 +148,63 @@ def build_parser():
         default=DEFAULT_RUNTIME_PACKAGE_ROOT,
     )
     return parser
+
+
+def load_run_config(path: Path | None) -> dict:
+    """Load optional user timing configuration without changing safe defaults."""
+    if path is None:
+        return {"models": None, "control_hz": DEFAULT_CONTROL_HZ,
+                "inference_hz": DEFAULT_CONTROL_HZ, "execution_points": 1,
+                "environment": {}}
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError("YAML config requires PyYAML; install pyyaml") from exc
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+    if not isinstance(raw, dict):
+        raise ValueError("run config must contain a YAML mapping")
+    timing = raw.get("timing", raw)
+    if not isinstance(timing, dict):
+        raise ValueError("run config timing must be a YAML mapping")
+    environment = raw.get("environment", {})
+    if not isinstance(environment, dict):
+        raise ValueError("run config environment must be a YAML mapping")
+    environment = {
+        str(key): os.path.expandvars(str(value))
+        for key, value in environment.items()
+    }
+    control_hz = float(timing.get("control_hz", DEFAULT_CONTROL_HZ))
+    inference_hz = timing.get("inference_hz")
+    execution_points = timing.get("execution_points")
+    if control_hz <= 0:
+        raise ValueError("control_hz must be positive")
+    if execution_points is None and inference_hz is None:
+        execution_points = 1
+        inference_hz = control_hz
+    elif execution_points is None:
+        inference_hz = float(inference_hz)
+        if inference_hz <= 0 or inference_hz > control_hz:
+            raise ValueError("inference_hz must be in (0, control_hz]")
+        execution_points = max(1, int(round(control_hz / inference_hz)))
+    else:
+        execution_points = int(execution_points)
+        if execution_points < 1:
+            raise ValueError("execution_points must be >= 1")
+        derived_hz = control_hz / execution_points
+        if inference_hz is None:
+            inference_hz = derived_hz
+        elif abs(float(inference_hz) - derived_hz) > 0.05:
+            raise ValueError(
+                "inference_hz and execution_points disagree; "
+                f"expected about {derived_hz:.3f} Hz"
+            )
+    return {
+        "models": raw.get("models"),
+        "environment": environment,
+        "control_hz": control_hz,
+        "inference_hz": float(inference_hz),
+        "execution_points": execution_points,
+    }
 
 
 def build_tcp_height_checker():
@@ -180,6 +257,8 @@ def build_controller(
     diagnostic_servo_hold: bool = False,
     record_runtime_package: bool = False,
     runtime_package_root: Path = DEFAULT_RUNTIME_PACKAGE_ROOT,
+    inference_period_points: int = 1,
+    runtime_environment: dict[str, str] | None = None,
 ):
     """Construct camera, RTDE-safety, and CUDA-worker dependencies safely."""
     runtime_package = None
@@ -223,6 +302,7 @@ def build_controller(
             models_dir,
             fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
             runtime_package_path=runtime_package_path,
+            runtime_environment=runtime_environment,
         )
         # cam1 is the wrist D435i; cam2 is the fixed external RGB camera.
         wrist_stream = D435iStream(
@@ -252,6 +332,7 @@ def build_controller(
             stop_requested=stop_requested,
             diagnostic_servo_hold=diagnostic_servo_hold,
             runtime_package=runtime_package,
+            inference_period_points=inference_period_points,
         )
         return AutonomySession(controller, wrist_stream, external_stream)
     except BaseException:
@@ -299,12 +380,23 @@ def main(argv: Sequence[str] | None = None):
     args = parser.parse_args(argv)
     if args.execute and not args.confirm_fixed_task:
         parser.error("--execute requires --confirm-fixed-task")
+    try:
+        timing = load_run_config(args.config)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
+    models_dir = args.models
+    if models_dir is None and timing.get("models"):
+        models_dir = Path(timing["models"]).expanduser()
+        if not models_dir.is_absolute() and args.config is not None:
+            models_dir = (args.config.parent / models_dir).resolve()
+    if models_dir is None:
+        parser.error("--models is required unless the YAML contains models: <onnx directory>")
     mode = RunMode.EXECUTING if args.execute else RunMode.DRY_RUN
     session = None
     try:
         with _operator_stop_event() as operator_stop:
             session = build_controller(
-                models_dir=args.models,
+                models_dir=models_dir,
                 robot_ip=args.robot_ip,
                 external_camera=args.external_camera,
                 mode=mode,
@@ -317,13 +409,16 @@ def main(argv: Sequence[str] | None = None):
                 diagnostic_servo_hold=args.diagnostic_servo_hold,
                 record_runtime_package=args.record_runtime_package,
                 runtime_package_root=args.runtime_package_root,
+                inference_period_points=timing["execution_points"],
+                runtime_environment=timing.get("environment", {}),
             )
             runtime_package = getattr(session.controller, "runtime_package", None)
             if args.record_runtime_package and runtime_package is not None:
                 print(f"[Autonomy] runtime package: {runtime_package.path}")
             print(
                 f"[Autonomy] mode={mode.value}; cam1=wrist D435i, "
-                "cam2=fixed external RGB; Ctrl+C stops immediately."
+                f"cam2=fixed external RGB; inference={timing['inference_hz']:.3f}Hz "
+                f"execution_points={timing['execution_points']}; Ctrl+C stops immediately."
             )
             reason = session.controller.run()
     except KeyboardInterrupt:
