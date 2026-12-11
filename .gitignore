@@ -6,8 +6,17 @@ __pycache__/
 *~
 .DS_Store
 .worktrees/
+.pytest_cache/
 smolvla_edge_deploy/onnx/
 autonomy_runs/
+
+# Exported SmolVLA model bundles & TensorRT caches
+smolvla_edge_pick_banana_*/
+models/smolvla_edge_*/
+**/engines/
+
+# Preserved historical wrist calibration capture
+calibration/wrist_20260728_233616/
 
 # Generated model artifacts
 *.onnx
