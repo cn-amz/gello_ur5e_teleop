@@ -1093,6 +1093,32 @@ def test_diagnostic_servo_hold_times_out_when_inference_stalls(tmp_path):
     assert backend.holds == []
 
 
+def test_pending_inference_timeout_starts_when_the_observation_is_ready(tmp_path):
+    """Synchronous simulation rendering must not consume worker time budget."""
+    clock = ManualClock()
+
+    class RenderedFrames:
+        def snapshot(self, state, _now_ns):
+            # Model two renders finishing 100 ms after controller tick start.
+            clock.advance(100_000_000)
+            captured_ns = clock()
+            frame = CameraFrame(np.zeros((1, 1, 3), np.uint8), captured_ns)
+            return Observation(frame, frame, np.asarray(state, np.float32), captured_ns)
+
+    controller = AutonomyController(
+        backend=FakeBackend(),
+        frames=RenderedFrames(),
+        worker=FakeWorker(),
+        state_reader=lambda: np.zeros(7, np.float32),
+        mode=RunMode.SIMULATION,
+        audit_root=tmp_path / "rendered_observation",
+        monotonic_ns=clock,
+        sleep=lambda _seconds: None,
+        max_sensor_to_result_ns=40_000_000,
+    )
+    assert controller.run(max_ticks=1) == "tick_limit"
+
+
 def test_inference_audit_records_result_provenance_and_legacy_noise_mode(tmp_path):
     """Audit provenance must describe the actual worker input, not a policy guess."""
     clock = ManualClock()

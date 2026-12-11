@@ -307,7 +307,12 @@ def test_worker_launch_inherits_cuda_libraries_before_spawn():
     }
     handle = None
     try:
-        handle = worker_module.start_inference_worker(Path("models"))
+        handle = worker_module.start_inference_worker(
+            Path("models"),
+            runtime_provider="trt",
+            trt_engine_cache_dir=Path("/models/fixed_task/onnx/engines/ort_trt_fp16"),
+            trt_fp16=True,
+        )
     finally:
         worker_module.mp.get_context = original_context
         worker_module.cuda_child_environment = original_environment
@@ -317,6 +322,9 @@ def test_worker_launch_inherits_cuda_libraries_before_spawn():
         handle.close()
     assert observed["ld_library_path_at_start"] == "/test/cublas:/test/cudnn"
     assert os.environ.get("LD_LIBRARY_PATH") == original_ld_library_path
+    assert handle._process.kwargs["args"][-3:] == (
+        "trt", "/models/fixed_task/onnx/engines/ort_trt_fp16", True,
+    )
 
 
 def test_shared_observation_mailbox_copies_full_frames_without_a_queue_payload():

@@ -1,0 +1,13 @@
+# Offline MuJoCo evaluation for the same exported SmolVLA package.
+# Keep this model path aligned with smolvla_autonomy_2hz.yaml unless an
+# experiment explicitly evaluates another exported ONNX directory.
+models: /home/kaly-guo/CodeSpcae/gello_teleop/smolvla_edge_pick_banana_gripper_smolvla_50ep_015000steps_7d_rtc_20260818/onnx
+timing:
+  control_hz: 50
+  inference_hz: 2
+  execution_points: 25
+
+# The ONNX worker is still CUDA based; this is separate from MUJOCO_GL=egl,
+# which must be set by the launcher before MuJoCo imports.
+environment:
+  LD_LIBRARY_PATH: "${CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cu13/lib:${CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cudnn/lib"

@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-Build TensorRT engines for g1_prefix.onnx + g2_denoise.onnx on the EDGE machine
-(the 4060 laptop). Engines are bound to this exact GPU/driver/TRT version — do NOT
-transfer engines between machines.
+Build diagnostic native TensorRT plans for g1_prefix.onnx + g2_denoise.onnx on
+the EDGE machine (the 4060 laptop). Engines are bound to this exact
+GPU/driver/TRT version — do NOT transfer engines between machines.
+
+The deployed SmolVLA runtime uses ONNX Runtime's TensorRT EP with its own
+engine cache (``onnx/engines/ort_trt_fp32`` or ``ort_trt_fp16``), not these
+native plans. Use the ``smolvla_autonomy_2hz_trt_*.yaml`` configs for normal
+runtime benchmarking.
 
 Usage:
   python build_engines.py --models <onnx dir> --out <engines dir> [--fp16]

@@ -1,0 +1,12 @@
+# TensorRT FP16 comparison for the same fixed task and 2 Hz policy cadence.
+models: /home/kaly-guo/CodeSpcae/gello_teleop/smolvla_edge_pick_banana_gripper_smolvla_50ep_015000steps_7d_rtc_20260818/onnx
+timing:
+  control_hz: 50
+  inference_hz: 2
+  execution_points: 25
+inference:
+  provider: trt
+  trt_fp16: true
+  trt_engine_cache_dir: /home/kaly-guo/CodeSpcae/gello_teleop/smolvla_edge_pick_banana_gripper_smolvla_50ep_015000steps_7d_rtc_20260818/onnx/engines/ort_trt_fp16
+environment:
+  LD_LIBRARY_PATH: "${CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cu13/lib:${CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cudnn/lib"

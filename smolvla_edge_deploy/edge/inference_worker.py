@@ -273,6 +273,9 @@ def _worker_main(
     fixed_diffusion_noise_seed,
     runtime_package_path,
     image_drain_state,
+    runtime_provider,
+    trt_engine_cache_dir,
+    trt_fp16,
 ):
     observations = None
     image_recorder = None
@@ -286,8 +289,18 @@ def _worker_main(
             image_recorder.start()
         from .runtime import SmolVLARuntime
 
-        runtime = SmolVLARuntime(models_dir, provider="cuda", verbose=False)
-        runtime.require_provider("CUDAExecutionProvider")
+        runtime = SmolVLARuntime(
+            models_dir,
+            provider=runtime_provider,
+            engines_dir=trt_engine_cache_dir,
+            trt_fp16=trt_fp16,
+            verbose=False,
+        )
+        required_provider = {
+            "cuda": "CUDAExecutionProvider",
+            "trt": "TensorrtExecutionProvider",
+        }[runtime_provider]
+        runtime.require_provider(required_provider)
         if not runtime.self_test():
             raise RuntimeError("ONNX reference self-test failed")
         noise_source = FixedDiffusionNoise(
@@ -475,8 +488,16 @@ def start_inference_worker(
     fixed_diffusion_noise_seed: int | None = None,
     runtime_package_path: Path | None = None,
     runtime_environment: Mapping[str, str] | None = None,
+    runtime_provider: str = "cuda",
+    trt_engine_cache_dir: Path | None = None,
+    trt_fp16: bool = False,
 ):
     """Launch a latest-only CUDA worker without sharing controller objects."""
+    runtime_provider = str(runtime_provider).lower()
+    if runtime_provider == "tensorrt":
+        runtime_provider = "trt"
+    if runtime_provider not in {"cuda", "trt"}:
+        raise ValueError("runtime_provider must be 'cuda' or 'trt'")
     context = mp.get_context("spawn")
     manager, results, status = create_latest_mailboxes(context)
     observations = SharedObservationMailbox.create(context)
@@ -497,6 +518,9 @@ def start_inference_worker(
             fixed_diffusion_noise_seed,
             None if runtime_package_path is None else str(Path(runtime_package_path)),
             image_drain_state,
+            runtime_provider,
+            None if trt_engine_cache_dir is None else str(Path(trt_engine_cache_dir)),
+            bool(trt_fp16),
         ),
         daemon=True,
         name="smolvla-inference",

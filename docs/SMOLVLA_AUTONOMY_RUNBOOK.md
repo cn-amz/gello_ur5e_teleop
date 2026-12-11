@@ -20,8 +20,10 @@ export SMOLVLA_GPU_LIBS="$CONDA_PREFIX/lib/python3.12/site-packages/nvidia"
 export LD_LIBRARY_PATH="$SMOLVLA_GPU_LIBS/cu13/lib:$SMOLVLA_GPU_LIBS/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-当前示例 YAML 已包含 `environment.LD_LIBRARY_PATH`，并会在 runtime 自检和 CUDA 子进程启动
-前自动展开 `${CONDA_PREFIX}`；因此按 YAML 工作流可以跳过两个 CUDA 动态库 export。
+当前示例 YAML 的 `environment.LD_LIBRARY_PATH` 会传给后续 spawn 的 CUDA 推理子进程；但
+`edge.runtime` 自检是在**当前 Python 进程**加载 CUDA provider，Linux 动态链接器需要在该 Python
+启动前就看到库路径。因此第 1 节的自检仍须保留上面的两个 export。自主命令在同一 shell 中紧接着
+运行即可复用该环境。
 
 **模型选择（推荐 YAML）。** 修改
 `smolvla_edge_deploy/configs/smolvla_autonomy_2hz.yaml` 中的 `models:` 即可换模型；确认该
@@ -61,6 +63,13 @@ python -m smolvla_edge_deploy.edge.autonomy \
 执行前确认：香蕉、白纸和两台相机保持训练时的固定布局；UR5e 已上电、`RUNNING`、
 `NORMAL`、`Remote Control`；急停可立即触及；工作空间内没有人或障碍物。
 
+### 真机前的 MuJoCo 离线接入（推荐）
+
+如果本次变更涉及 ONNX 模型、相机/状态契约或 action scheduler，先完成
+[`SMOLVLA_SIMULATION_RUNBOOK.md`](SMOLVLA_SIMULATION_RUNBOOK.md) 的 MuJoCo 闭环。它使用同一模型、
+双 RGB 顺序、7D state/action 和调度器，但**不连接任何硬件，也不替代本指南第 1、2 节**。完成后从
+下面第 1 节重新开始真机启动流程；保持默认 `--backend real`，不要把 `--backend sim` 与 `--execute` 混用。
+
 ## 1. 先开推理：GPU/ONNX 自检
 
 此命令只加载本地 ONNX 权重并在 RTX 4060 上运行 warmup 与参考输出对比；**不打开相机，
@@ -80,6 +89,63 @@ python -m smolvla_edge_deploy.edge.runtime \
 
 出现 CPU fallback、`self_test` 失败或 CUDA provider 缺失时，停止操作并排查环境；不要启动
 下发程序。
+
+### TensorRT 对比（先 FP32，后 FP16）
+
+TensorRT 是 CUDA 默认路径之外的显式对比项，不会因为安装了 TensorRT 自动启用。使用的
+环境仍是 `smolvla_ur5e`，并且必须先完成上面的 CUDA 自检。TensorRT 由 ONNX Runtime
+的 `TensorrtExecutionProvider` 执行，`CUDAExecutionProvider` 保留为不支持子图的回退。
+
+当前 `onnxruntime-gpu 1.28.0` 的 TRT EP 需要 TensorRT ABI 10；安装固定使用 CUDA 13 的
+`10.13.3.9`。其 library wheel 约 2.74 GB，在终端中以下下载命令可中断后续传：
+
+```bash
+source /home/kaly-guo/anaconda3/bin/activate smolvla_ur5e
+mkdir -p /tmp/smolvla-trt-wheels
+curl -fL -C - --retry 20 --retry-delay 10 \
+  --output /tmp/smolvla-trt-wheels/tensorrt_cu13_libs-10.13.3.9-py2.py3-none-manylinux_2_28_x86_64.whl \
+  https://pypi.nvidia.com/tensorrt-cu13-libs/tensorrt_cu13_libs-10.13.3.9-py2.py3-none-manylinux_2_28_x86_64.whl
+sha256sum /tmp/smolvla-trt-wheels/tensorrt_cu13_libs-10.13.3.9-py2.py3-none-manylinux_2_28_x86_64.whl
+# 预期：19a54f2106f7d9496433a01a596fa4e363f58901110306abe1ce7b6e9617c6a7
+python -m pip install --no-user --no-deps \
+  /tmp/smolvla-trt-wheels/tensorrt_cu13_libs-10.13.3.9-py2.py3-none-manylinux_2_28_x86_64.whl
+python -m pip install --no-user --no-deps --extra-index-url https://pypi.nvidia.com \
+  'tensorrt-cu13-bindings==10.13.3.9' 'tensorrt-cu13==10.13.3.9'
+python -c 'import tensorrt as trt; print(trt.__version__)'
+```
+
+最后一行必须输出 `10.13.3.9` 后才能继续；不要混装 TensorRT 11，因为本环境的 ORT 插件
+查找的是 `libnvinfer.so.10`。安装完成后重新打开终端，再进入下面的 FP32 比较步骤。
+这里的 `--no-deps` 用于避开该固定 NVIDIA library wheel 中已废弃、无法构建的
+`nvidia-cuda-runtime-cu13` 别名；本环境已安装实际的 CUDA 13 runtime。后续 provider/self-test 是最终
+可用性门槛。
+
+两份配置与 CUDA 的 `smolvla_autonomy_2hz.yaml` 位于同一目录，模型与 2 Hz 节奏完全相同：
+
+| 精度 | 配置 | ORT engine cache |
+| --- | --- | --- |
+| FP32 | `smolvla_autonomy_2hz_trt_fp32.yaml` | `<onnx>/engines/ort_trt_fp32/` |
+| FP16 | `smolvla_autonomy_2hz_trt_fp16.yaml` | `<onnx>/engines/ort_trt_fp16/` |
+
+不要使用旧的 `build_engines.py` 输出作为此运行路径的输入：它生成的是 TensorRT 原生 plan，
+而本运行时使用的是 ORT TensorRT EP 的 engine cache。首次执行下列**只推理自检**命令会在
+相应 cache 目录生成可复用的 ORT engine；CUDA、驱动、TensorRT 版本或 ONNX 改变后应删除
+对应 cache 并重新验证。
+
+```bash
+# 先做 FP32：不打开相机、不连接 RTDE、不发送机械臂命令。
+python -m smolvla_edge_deploy.edge.runtime \
+  --config smolvla_edge_deploy/configs/smolvla_autonomy_2hz_trt_fp32.yaml
+
+# FP32 自检通过后才做 FP16。
+python -m smolvla_edge_deploy.edge.runtime \
+  --config smolvla_edge_deploy/configs/smolvla_autonomy_2hz_trt_fp16.yaml
+```
+
+每次必须同时看到 `G1 providers` 含 `TensorrtExecutionProvider` 与
+`[runtime] self_test PASS`；否则 TRT 没有被选中或精度误差不合格，停止在推理阶段，勿启动
+自主下发。比较时记录两份配置的 warmup 后 `self_test: one chunk in ... ms`；不要把首次
+engine 构建时间当作推理延迟。
 
 ## 2. 再开下发：60 秒 dry-run
 

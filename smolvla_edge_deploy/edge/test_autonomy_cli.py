@@ -137,6 +137,74 @@ def test_cli_forwards_runtime_package_options(tmp_path):
     assert observed["runtime_package_root"] == tmp_path / "packages"
 
 
+def test_cli_forwards_trt_config_to_existing_worker_path(tmp_path):
+    observed, session = {}, FakeSession()
+    config = tmp_path / "trt.yaml"
+    config.write_text(
+        "models: /models/fixed_task/onnx\n"
+        "inference:\n"
+        "  provider: trt\n"
+        "  trt_fp16: true\n"
+        "  trt_engine_cache_dir: /models/fixed_task/onnx/engines/ort_trt_fp16\n"
+    )
+    original = autonomy.build_controller
+    autonomy.build_controller = lambda **kwargs: (observed.update(kwargs) or session)
+    try:
+        assert autonomy.main(["--config", str(config), "--log-dir", str(tmp_path)]) == 0
+    finally:
+        autonomy.build_controller = original
+    assert observed["runtime_provider"] == "trt"
+    assert observed["trt_fp16"] is True
+    assert observed["trt_engine_cache_dir"] == Path(
+        "/models/fixed_task/onnx/engines/ort_trt_fp16"
+    )
+
+
+def test_simulation_cli_uses_the_offline_builder_without_execute(tmp_path):
+    observed, session = {}, FakeSession()
+    original = autonomy.build_simulation_controller
+    autonomy.build_simulation_controller = (
+        lambda **kwargs: (observed.update(kwargs) or session)
+    )
+    try:
+        assert autonomy.main([
+            "--models", "models", "--backend", "sim", "--sim-seed", "9",
+            "--sim-domain-randomization", "--log-dir", str(tmp_path),
+        ]) == 0
+    finally:
+        autonomy.build_simulation_controller = original
+    assert observed["models_dir"] == Path("models")
+    assert observed["seed"] == 9
+    assert observed["domain_randomization"] is True
+
+
+def test_simulation_cli_forwards_trt_config_to_the_shared_worker(tmp_path):
+    observed, session = {}, FakeSession()
+    config = tmp_path / "sim-trt.yaml"
+    config.write_text(
+        "models: /models/fixed_task/onnx\n"
+        "inference:\n"
+        "  provider: trt\n"
+        "  trt_fp16: false\n"
+        "  trt_engine_cache_dir: /models/fixed_task/onnx/engines/ort_trt_fp32\n"
+    )
+    original = autonomy.build_simulation_controller
+    autonomy.build_simulation_controller = (
+        lambda **kwargs: (observed.update(kwargs) or session)
+    )
+    try:
+        assert autonomy.main([
+            "--config", str(config), "--backend", "sim", "--log-dir", str(tmp_path),
+        ]) == 0
+    finally:
+        autonomy.build_simulation_controller = original
+    assert observed["runtime_provider"] == "trt"
+    assert observed["trt_fp16"] is False
+    assert observed["trt_engine_cache_dir"] == Path(
+        "/models/fixed_task/onnx/engines/ort_trt_fp32"
+    )
+
+
 def test_runtime_package_root_failure_happens_before_worker_start(tmp_path):
     blocked = tmp_path / "blocked"
     blocked.write_text("not a directory")
@@ -183,6 +251,7 @@ if __name__ == "__main__":
         test_cli_forwards_fixed_noise_and_servo_hold_without_enabling_gripper(path)
         test_cli_can_restore_fresh_diffusion_noise_for_diagnosis(path)
         test_cli_forwards_runtime_package_options(path)
+        test_simulation_cli_uses_the_offline_builder_without_execute(path)
         test_runtime_package_root_failure_happens_before_worker_start(path)
     test_robot_state_reader_tracks_last_commanded_gripper()
     print("PASS autonomous CLI")

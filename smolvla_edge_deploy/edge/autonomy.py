@@ -116,6 +116,11 @@ def build_parser():
                         help="directory containing deploy_config.json and ONNX weights; overrides YAML")
     parser.add_argument("--config", type=Path, default=None,
                         help="optional YAML run config (inference_hz/execution_points)")
+    parser.add_argument(
+        "--backend", choices=("real", "sim"), default="real",
+        help=("real: existing RTDE/camera flow (default); sim: MuJoCo dual-RGB "
+              "integration run with no hardware access"),
+    )
     parser.add_argument("--execute", action="store_true",
                         help="allow physical motion after all startup gates pass")
     parser.add_argument("--confirm-fixed-task", action="store_true",
@@ -143,6 +148,14 @@ def build_parser():
     parser.add_argument("--diagnostic-servo-hold", action="store_true")
     parser.add_argument("--record-runtime-package", action="store_true")
     parser.add_argument(
+        "--sim-seed", type=int, default=0,
+        help="MuJoCo reset seed used with --backend sim (default: 0)",
+    )
+    parser.add_argument(
+        "--sim-domain-randomization", action="store_true",
+        help="enable the existing PickPlaceEnv randomization with --backend sim",
+    )
+    parser.add_argument(
         "--runtime-package-root",
         type=Path,
         default=DEFAULT_RUNTIME_PACKAGE_ROOT,
@@ -155,7 +168,8 @@ def load_run_config(path: Path | None) -> dict:
     if path is None:
         return {"models": None, "control_hz": DEFAULT_CONTROL_HZ,
                 "inference_hz": DEFAULT_CONTROL_HZ, "execution_points": 1,
-                "environment": {}}
+                "environment": {}, "runtime_provider": "cuda",
+                "trt_fp16": False, "trt_engine_cache_dir": None}
     try:
         import yaml
     except ImportError as exc:
@@ -173,6 +187,20 @@ def load_run_config(path: Path | None) -> dict:
         str(key): os.path.expandvars(str(value))
         for key, value in environment.items()
     }
+    inference = raw.get("inference", {})
+    if not isinstance(inference, dict):
+        raise ValueError("run config inference must be a YAML mapping")
+    runtime_provider = str(inference.get("provider", "cuda")).lower()
+    if runtime_provider == "tensorrt":
+        runtime_provider = "trt"
+    if runtime_provider not in {"cuda", "trt"}:
+        raise ValueError("inference.provider must be 'cuda' or 'trt'")
+    trt_fp16 = inference.get("trt_fp16", False)
+    if not isinstance(trt_fp16, bool):
+        raise ValueError("inference.trt_fp16 must be a boolean")
+    trt_engine_cache_dir = inference.get("trt_engine_cache_dir")
+    if trt_engine_cache_dir is not None:
+        trt_engine_cache_dir = os.path.expandvars(str(trt_engine_cache_dir))
     control_hz = float(timing.get("control_hz", DEFAULT_CONTROL_HZ))
     inference_hz = timing.get("inference_hz")
     execution_points = timing.get("execution_points")
@@ -204,6 +232,9 @@ def load_run_config(path: Path | None) -> dict:
         "control_hz": control_hz,
         "inference_hz": float(inference_hz),
         "execution_points": execution_points,
+        "runtime_provider": runtime_provider,
+        "trt_fp16": trt_fp16,
+        "trt_engine_cache_dir": trt_engine_cache_dir,
     }
 
 
@@ -259,6 +290,9 @@ def build_controller(
     runtime_package_root: Path = DEFAULT_RUNTIME_PACKAGE_ROOT,
     inference_period_points: int = 1,
     runtime_environment: dict[str, str] | None = None,
+    runtime_provider: str = "cuda",
+    trt_engine_cache_dir: Path | None = None,
+    trt_fp16: bool = False,
 ):
     """Construct camera, RTDE-safety, and CUDA-worker dependencies safely."""
     runtime_package = None
@@ -303,6 +337,9 @@ def build_controller(
             fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
             runtime_package_path=runtime_package_path,
             runtime_environment=runtime_environment,
+            runtime_provider=runtime_provider,
+            trt_engine_cache_dir=trt_engine_cache_dir,
+            trt_fp16=trt_fp16,
         )
         # cam1 is the wrist D435i; cam2 is the fixed external RGB camera.
         wrist_stream = D435iStream(
@@ -356,6 +393,87 @@ def build_controller(
         raise
 
 
+def build_simulation_controller(
+    *,
+    models_dir: Path,
+    log_dir: Path,
+    stop_requested: Callable[[], bool],
+    fixed_diffusion_noise_seed: int | None = None,
+    record_runtime_package: bool = False,
+    runtime_package_root: Path = DEFAULT_RUNTIME_PACKAGE_ROOT,
+    inference_period_points: int = 1,
+    runtime_environment: dict[str, str] | None = None,
+    runtime_provider: str = "cuda",
+    trt_engine_cache_dir: Path | None = None,
+    trt_fp16: bool = False,
+    seed: int | None = 0,
+    domain_randomization: bool = False,
+):
+    """Build the offline MuJoCo variant without importing RTDE or cameras."""
+    runtime_package = None
+    worker = None
+    backend = None
+    try:
+        if record_runtime_package:
+            runtime_package = RuntimePackageRecorder(
+                runtime_package_root,
+                manifest={
+                    "schema_version": 1,
+                    "mode": RunMode.SIMULATION.value,
+                    "fixed_diffusion_noise_seed": fixed_diffusion_noise_seed,
+                    "models_dir_name": models_dir.name,
+                    "control_dt_ns": 20_000_000,
+                    "jpeg_quality": 80,
+                    "simulation": {
+                        "seed": seed,
+                        "domain_randomization": bool(domain_randomization),
+                    },
+                },
+            )
+            runtime_package.start()
+        from .simulation import build_simulation
+
+        backend, frames = build_simulation(
+            seed=seed, domain_randomization=domain_randomization
+        )
+        worker = start_inference_worker(
+            models_dir,
+            fixed_diffusion_noise_seed=fixed_diffusion_noise_seed,
+            runtime_package_path=(None if runtime_package is None else runtime_package.path),
+            runtime_environment=runtime_environment,
+            runtime_provider=runtime_provider,
+            trt_engine_cache_dir=trt_engine_cache_dir,
+            trt_fp16=trt_fp16,
+        )
+        controller = AutonomyController(
+            backend=backend,
+            frames=frames,
+            worker=worker,
+            state_reader=lambda: np.asarray(
+                backend.environment.get_smolvla_state(), dtype=np.float32
+            ),
+            mode=RunMode.SIMULATION,
+            audit_root=log_dir,
+            stop_requested=stop_requested,
+            runtime_package=runtime_package,
+            inference_period_points=inference_period_points,
+        )
+        return AutonomySession(controller, None, None)
+    except BaseException:
+        for resource, method_name in ((worker, "close"), (backend, "close")):
+            if resource is not None:
+                try:
+                    getattr(resource, method_name)()
+                except BaseException:
+                    pass
+        if runtime_package is not None:
+            try:
+                runtime_package.close("startup_failed")
+            except BaseException:
+                pass
+        raise
+
+
 @contextmanager
 def _operator_stop_event():
     """Translate Ctrl+C/SIGTERM into an audited controller stop condition."""
@@ -380,6 +498,10 @@ def main(argv: Sequence[str] | None = None):
     args = parser.parse_args(argv)
     if args.execute and not args.confirm_fixed_task:
         parser.error("--execute requires --confirm-fixed-task")
+    if args.backend == "sim" and args.execute:
+        parser.error("--backend sim executes MuJoCo; do not pass --execute")
+    if args.backend == "sim" and args.diagnostic_servo_hold:
+        parser.error("--diagnostic-servo-hold is only available with --backend real")
     try:
         timing = load_run_config(args.config)
     except (OSError, ValueError, RuntimeError) as exc:
@@ -391,34 +513,63 @@ def main(argv: Sequence[str] | None = None):
             models_dir = (args.config.parent / models_dir).resolve()
     if models_dir is None:
         parser.error("--models is required unless the YAML contains models: <onnx directory>")
-    mode = RunMode.EXECUTING if args.execute else RunMode.DRY_RUN
+    trt_engine_cache_dir = timing.get("trt_engine_cache_dir")
+    if trt_engine_cache_dir is not None:
+        trt_engine_cache_dir = Path(trt_engine_cache_dir).expanduser()
+        if not trt_engine_cache_dir.is_absolute() and args.config is not None:
+            trt_engine_cache_dir = (args.config.parent / trt_engine_cache_dir).resolve()
+    mode = (
+        RunMode.SIMULATION if args.backend == "sim"
+        else (RunMode.EXECUTING if args.execute else RunMode.DRY_RUN)
+    )
     session = None
     try:
         with _operator_stop_event() as operator_stop:
-            session = build_controller(
-                models_dir=models_dir,
-                robot_ip=args.robot_ip,
-                external_camera=args.external_camera,
-                mode=mode,
-                use_gripper=(
-                    mode is RunMode.EXECUTING and not args.diagnostic_servo_hold
-                ),
-                log_dir=args.log_dir,
-                stop_requested=operator_stop.is_set,
-                fixed_diffusion_noise_seed=args.fixed_diffusion_noise_seed,
-                diagnostic_servo_hold=args.diagnostic_servo_hold,
-                record_runtime_package=args.record_runtime_package,
-                runtime_package_root=args.runtime_package_root,
-                inference_period_points=timing["execution_points"],
-                runtime_environment=timing.get("environment", {}),
-            )
+            if mode is RunMode.SIMULATION:
+                session = build_simulation_controller(
+                    models_dir=models_dir,
+                    log_dir=args.log_dir,
+                    stop_requested=operator_stop.is_set,
+                    fixed_diffusion_noise_seed=args.fixed_diffusion_noise_seed,
+                    record_runtime_package=args.record_runtime_package,
+                    runtime_package_root=args.runtime_package_root,
+                    inference_period_points=timing["execution_points"],
+                    runtime_environment=timing.get("environment", {}),
+                    runtime_provider=timing["runtime_provider"],
+                    trt_engine_cache_dir=trt_engine_cache_dir,
+                    trt_fp16=timing["trt_fp16"],
+                    seed=args.sim_seed,
+                    domain_randomization=args.sim_domain_randomization,
+                )
+            else:
+                session = build_controller(
+                    models_dir=models_dir,
+                    robot_ip=args.robot_ip,
+                    external_camera=args.external_camera,
+                    mode=mode,
+                    use_gripper=(
+                        mode is RunMode.EXECUTING and not args.diagnostic_servo_hold
+                    ),
+                    log_dir=args.log_dir,
+                    stop_requested=operator_stop.is_set,
+                    fixed_diffusion_noise_seed=args.fixed_diffusion_noise_seed,
+                    diagnostic_servo_hold=args.diagnostic_servo_hold,
+                    record_runtime_package=args.record_runtime_package,
+                    runtime_package_root=args.runtime_package_root,
+                    inference_period_points=timing["execution_points"],
+                    runtime_environment=timing.get("environment", {}),
+                    runtime_provider=timing["runtime_provider"],
+                    trt_engine_cache_dir=trt_engine_cache_dir,
+                    trt_fp16=timing["trt_fp16"],
+                )
             runtime_package = getattr(session.controller, "runtime_package", None)
             if args.record_runtime_package and runtime_package is not None:
                 print(f"[Autonomy] runtime package: {runtime_package.path}")
             print(
                 f"[Autonomy] mode={mode.value}; cam1=wrist D435i, "
                 f"cam2=fixed external RGB; inference={timing['inference_hz']:.3f}Hz "
-                f"execution_points={timing['execution_points']}; Ctrl+C stops immediately."
+                f"execution_points={timing['execution_points']}; "
+                f"provider={timing['runtime_provider']}; Ctrl+C stops immediately."
             )
             reason = session.controller.run()
     except KeyboardInterrupt:

@@ -1,5 +1,8 @@
 """Hardware-free contract checks for the planning ↔ SmolVLA boundary."""
 
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
 import numpy as np
 
 try:
@@ -86,9 +89,26 @@ def test_single_banana_a4_layout_is_mirrored_across_robot_centerline():
     assert TARGET_BIN_INNER_HALF_SIZE_XY == A4_HALF_SIZE_XY
 
 
+def test_banana_collision_covers_each_visible_capsule():
+    """The simulated fruit may not be visible where the gripper passes through it."""
+    scene_path = Path(__file__).resolve().parents[1] / "scenes" / "scene_desktop_fruit_pick_place.xml"
+    root = ET.parse(scene_path).getroot()
+    geoms = {geom.attrib["name"]: geom for geom in root.findall(".//geom")}
+
+    for name in ("banana_left", "banana_middle", "banana_right"):
+        assert geoms[name].attrib.get("contype", "1") != "0"
+        assert geoms[name].attrib.get("conaffinity", "1") != "0"
+
+    # Keep the long-standing invisible centre anchor for state/reward code,
+    # but do not let it duplicate the middle capsule's contact force.
+    assert geoms["banana_collision"].attrib["contype"] == "0"
+    assert geoms["banana_collision"].attrib["conaffinity"] == "0"
+
+
 if __name__ == "__main__":
     test_state_and_action_are_exactly_seven_dimensional()
     test_gripper_conversion_matches_smolvla_convention()
     test_residual_is_bounded_before_becoming_an_absolute_action()
     test_single_banana_a4_layout_is_mirrored_across_robot_centerline()
+    test_banana_collision_covers_each_visible_capsule()
     print("SmolVLA planning contract: PASS")

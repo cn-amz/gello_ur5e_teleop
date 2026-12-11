@@ -37,7 +37,14 @@ class SmolVLARuntime:
     NUM_STEPS = 10
     DT = -1.0 / NUM_STEPS
 
-    def __init__(self, models_dir, provider="cuda", engines_dir=None, verbose=True):
+    def __init__(
+        self,
+        models_dir,
+        provider="cuda",
+        engines_dir=None,
+        trt_fp16=False,
+        verbose=True,
+    ):
         self.models_dir = Path(models_dir)
         self.cfg = json.loads((self.models_dir / "deploy_config.json").read_text())
         z = np.load(self.models_dir / "norm.npz")
@@ -53,23 +60,42 @@ class SmolVLARuntime:
         self.sess_opts = ort.SessionOptions()
         self.sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        # Prefer prebuilt TRT engines (fastest) if provided and provider=trt.
-        self.use_trt = (provider == "trt")
-        if self.use_trt and engines_dir:
-            self._load_trt(engines_dir)
-        else:
-            self._load_ort(provider)
+        # TensorRT is supplied through ONNX Runtime's TensorRT EP.  The EP
+        # creates and reuses its own compatible engine cache for these ONNX
+        # graphs; raw TensorRT plan files are not passed to InferenceSession.
+        self._load_ort(provider, engines_dir=engines_dir, trt_fp16=trt_fp16)
         self._rtc = self.rtc_support()
         if verbose:
             self._info()
 
-    def _load_ort(self, provider):
+    @staticmethod
+    def default_trt_engine_cache_dir(models_dir, *, trt_fp16):
+        """Return the precision-specific ORT TensorRT cache for one model."""
+        precision = "fp16" if trt_fp16 else "fp32"
+        return Path(models_dir) / "engines" / f"ort_trt_{precision}"
+
+    def _load_ort(self, provider, *, engines_dir=None, trt_fp16=False):
         provs = self.ort.get_available_providers()
+        if provider == "tensorrt":
+            provider = "trt"
         if provider == "cuda" and "CUDAExecutionProvider" in provs:
             p = [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "DEFAULT"}),
                  "CPUExecutionProvider"]
-        elif provider == "tensorrt" and "TensorrtExecutionProvider" in provs:
-            p = ["TensorrtExecutionProvider", "CPUExecutionProvider"]
+        elif provider == "trt" and "TensorrtExecutionProvider" in provs:
+            cache_dir = Path(engines_dir) if engines_dir else self.default_trt_engine_cache_dir(
+                self.models_dir, trt_fp16=trt_fp16
+            )
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            self.trt_engine_cache_dir = cache_dir
+            p = [
+                ("TensorrtExecutionProvider", {
+                    "trt_engine_cache_enable": True,
+                    "trt_engine_cache_path": str(cache_dir),
+                    "trt_fp16_enable": bool(trt_fp16),
+                }),
+                ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "DEFAULT"}),
+                "CPUExecutionProvider",
+            ]
         else:
             p = ["CPUExecutionProvider"]
             print(f"[runtime] {provider} unavailable ({provs}); falling back to CPU")
@@ -97,24 +123,6 @@ class SmolVLARuntime:
     def rtc_support(self):
         from .rtc_compat import detect_rtc_support
         return detect_rtc_support(self.g2_input_names(), self.g1_input_names())
-
-    def _load_trt(self, engines_dir):
-        import tensorrt as trt
-        import ctypes
-        import onnxruntime as ort
-        g1 = Path(engines_dir) / "g1.engine"
-        g2 = Path(engines_dir) / "g2.engine"
-        if not (g1.exists() and g2.exists()):
-            raise FileNotFoundError(f"TRT engines missing in {engines_dir} (run build_engines.py)")
-        # ORT TensorrtExecutionProvider pointed at our engines
-        ep = ("TensorrtExecutionProvider", {
-            "trt_engine_cache_enable": True,
-            "trt_engine_cache_path": str(engines_dir),
-        })
-        self.sess_g1 = ort.InferenceSession(str(self.models_dir / "g1_prefix.onnx"),
-                                            self.sess_opts, providers=[ep, "CPUExecutionProvider"])
-        self.sess_g2 = ort.InferenceSession(str(self.models_dir / "g2_denoise.onnx"),
-                                            self.sess_opts, providers=[ep, "CPUExecutionProvider"])
 
     # ---------------- inference core ----------------
     def encode_prefix(self, img_cam1, img_cam2, state):
@@ -266,8 +274,12 @@ def main(argv=None):
     ap.add_argument("--models", default=None)
     ap.add_argument("--config", default=None,
                     help="YAML containing models: <onnx directory>")
-    ap.add_argument("--provider", default="cuda", choices=["cuda", "tensorrt", "trt", "cpu"])
+    ap.add_argument("--provider", default=None, choices=["cuda", "tensorrt", "trt", "cpu"])
     ap.add_argument("--engines", default=None)
+    precision_group = ap.add_mutually_exclusive_group()
+    precision_group.add_argument("--trt-fp16", action="store_true", dest="trt_fp16")
+    precision_group.add_argument("--trt-fp32", action="store_false", dest="trt_fp16")
+    ap.set_defaults(trt_fp16=None)
     ap.add_argument("--run", action="store_true", help="print one action chunk")
     args = ap.parse_args(argv)
     models = args.models
@@ -280,6 +292,19 @@ def main(argv=None):
             models = config.get("models")
             if models and not Path(models).is_absolute():
                 models = str((config_path.parent / models).resolve())
+    inference_config = config.get("inference", {})
+    if not isinstance(inference_config, dict):
+        raise ValueError("config inference must be a mapping")
+    provider = args.provider or str(inference_config.get("provider", "cuda")).lower()
+    if provider == "tensorrt":
+        provider = "trt"
+    engines_dir = args.engines
+    if engines_dir is None:
+        engines_dir = inference_config.get("trt_engine_cache_dir")
+    trt_fp16 = (
+        bool(inference_config.get("trt_fp16", False))
+        if args.trt_fp16 is None else args.trt_fp16
+    )
     if models is None:
         models = str(_HERE / "onnx")
     env = {}
@@ -289,9 +314,13 @@ def main(argv=None):
     child_base = dict(os.environ)
     child_base.update({str(k): os.path.expandvars(str(v)) for k, v in env.items()})
     with temporary_environment(cuda_child_environment(child_base)):
-        rt = SmolVLARuntime(models, provider=args.provider, engines_dir=args.engines)
-        if args.provider == "cuda":
+        rt = SmolVLARuntime(
+            models, provider=provider, engines_dir=engines_dir, trt_fp16=trt_fp16
+        )
+        if provider == "cuda":
             rt.require_provider("CUDAExecutionProvider")
+        elif provider == "trt":
+            rt.require_provider("TensorrtExecutionProvider")
         ok = rt.self_test()
     if args.run and ok:
         img = np.random.rand(1, 3, 480, 640).astype(np.float32)

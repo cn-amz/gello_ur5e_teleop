@@ -40,8 +40,10 @@ python teleop/gamepad_teleop.py
 | `OPERATION.md` | 操作指南 |
 | `GRASPNET.md` | GraspNet 专用环境、仿真 RGB-D 识别、候选诊断与多视角补全路线 |
 | `SMOLVLA_AUTONOMY_RUNBOOK.md` | SmolVLA 自主执行：先验证推理、再启动下发 |
+| `SMOLVLA_SIMULATION_RUNBOOK.md` | SmolVLA → MuJoCo 离线接入：真机 Runbook 前的双 RGB/7D/ONNX 闭环验证 |
 | `REPLAY.md` | 原始真机采集与 SmolVLA 执行的 MuJoCo + 双相机回放操作说明 |
 | `EXPERIMENTS/2026-08-04-smolvla-autonomy-dry-run.md` | SmolVLA 边缘端双相机/RTDE 60 秒 dry-run 实验记录 |
+| `EXPERIMENTS/2026-09-06-smolvla-mujoco-integration.md` | SmolVLA → MuJoCo 接入记录、验证证据与 GPU 阻塞状态 |
 | `QUICKSTART_REAL_DATA_COLLECTION.md` | 真机双相机采集的最短安全启动流程 |
 | `TROUBLESHOOTING.md` | 问题与解决记录 |
 | `HANDOVER.md` | 交接文档与 BC→PPO 路线图（仿真 pick-and-place） |

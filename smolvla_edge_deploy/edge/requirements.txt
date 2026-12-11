@@ -7,10 +7,14 @@
 #   numpy
 pyyaml                 # optional autonomy timing YAML (--config)
 #
-# Optional (TensorRT engines, faster):
-#   tensorrt                     # version must match your installed TensorRT + CUDA
+# Optional (TensorRT EP, faster; CUDA 13 / ORT TensorRT ABI 10):
+#   # Download/install the pinned library wheel per SMOLVLA_AUTONOMY_RUNBOOK.md.
+#   # Its obsolete nvidia-cuda-runtime-cu13 alias requires --no-deps here.
+#   python -m pip install --no-deps --extra-index-url https://pypi.nvidia.com \
+#       'tensorrt-cu13-bindings==10.13.3.9' 'tensorrt-cu13==10.13.3.9'
 #
-# Then run:
-#   python build_engines.py --models <onnx dir> --out engines          # fp32 (safe)
-#   python build_engines.py --models <onnx dir> --out engines --fp16   # faster
-#   python runtime.py --models <onnx dir> --provider trt --engines engines
+# Then self-test via the matching config:
+#   python -m smolvla_edge_deploy.edge.runtime --config \
+#     smolvla_edge_deploy/configs/smolvla_autonomy_2hz_trt_fp32.yaml
+#   python -m smolvla_edge_deploy.edge.runtime --config \
+#     smolvla_edge_deploy/configs/smolvla_autonomy_2hz_trt_fp16.yaml

@@ -13,6 +13,7 @@ from .scheduler import ActionChunkScheduler, InvalidActionChunk, StaleActionChun
 class RunMode(str, Enum):
     DRY_RUN = "dry_run"
     EXECUTING = "executing"
+    SIMULATION = "simulation"
 
 
 class RunState(str, Enum):
@@ -165,7 +166,7 @@ class AutonomyController:
                         safe_target = state[:6]
                     self._servo_hold_target = safe_target.copy()
                     self.scheduler.seed(safe_target, at_ns=now_ns)
-                    if self.mode is RunMode.EXECUTING:
+                    if self.mode in (RunMode.EXECUTING, RunMode.SIMULATION):
                         self.backend.start_loop()
                     self.state = RunState.ARMED
                     start_ns = now_ns
@@ -174,7 +175,10 @@ class AutonomyController:
                 self._next_request_id += 1
                 request = InferenceRequest(
                     observation=observation,
-                    requested_ns=now_ns,
+                    # A synchronous source (MuJoCo renderer) can finish an
+                    # image after this control tick began.  The inference
+                    # deadline starts only once a complete observation exists.
+                    requested_ns=observation.observed_ns,
                     request_id=request_id,
                 )
                 inference_due = (
@@ -185,7 +189,7 @@ class AutonomyController:
                     self.worker.submit(request)
                     last_inference_submit_tick = tick
                     if pending_since_ns is None:
-                        pending_since_ns = now_ns
+                        pending_since_ns = observation.observed_ns
                 result = self.worker.take_result()
                 # Work submitted above can stall (or simply be descheduled)
                 # after the tick began.  Safety and action timing must use

@@ -7,6 +7,12 @@ timing:
   inference_hz: 2
   execution_points: 25  # 25 points × 20 ms = 0.5 s between inferences
 
+# Default deployment path. The TensorRT comparison configs are kept alongside
+# this file so CUDA remains the safe, unchanged fallback.
+inference:
+  provider: cuda
+  trt_fp16: false
+
 # Optional child-process environment. ${CONDA_PREFIX} is expanded at startup.
 # cuda_child_environment still prepends the active environment's default CUDA
 # and cuDNN directories, so this block is only needed for custom library paths.
